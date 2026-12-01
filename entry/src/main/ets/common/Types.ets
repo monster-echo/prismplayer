@@ -40,6 +40,26 @@ export interface SubtitleTrackOption {
   format?: string;
 }
 
+/**
+ * 用户为某个条目选定的外挂字幕（在线搜索 / 本地导入）。
+ * 正文落 `<filesDir>/subtitles`，这里只存元数据；`label` 与 `originUrl` 要原样保留，
+ * 回放时重新 parse 才能得到和当初一致的 track.id。
+ */
+export interface SubtitleChoice {
+  label: string;
+  /** 'zh' | 'en' | 'zh-en' | 'und' */
+  lang: string;
+  /** 'ass' | 'ssa' | 'srt' | 'vtt' */
+  format: string;
+  /** 文件名，相对 `<filesDir>/subtitles` */
+  file: string;
+  /** 原始来源地址：只用于重建 track.id 和格式判定，回放不重新下载 */
+  originUrl: string;
+  enabled: boolean;
+  /** 'online' | 'import' */
+  source: string;
+}
+
 export type DecoderEngineMode = 'native_hw' | 'ffmpeg_sw';
 
 export type AspectMode = 'fit' | 'fill' | '16:9' | '21:9' | '4:3';

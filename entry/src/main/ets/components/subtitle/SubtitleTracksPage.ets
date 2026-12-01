@@ -1,8 +1,6 @@
 import { common } from '@kit.AbilityKit';
-import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { picker } from '@kit.CoreFileKit';
 import { ExternalSubtitleTrack, PlayerTrackItem } from '../../common/Types';
-import { SubtitleEngine } from '../../services/SubtitleEngine';
-import { SubtitleService } from '../../services/SubtitleService';
 import { SubtitleSession } from '../../services/SubtitleSession';
 import {
   SubtitleChip,
@@ -52,29 +50,11 @@ export struct SubtitleTracksPage {
       const uris = await docPicker.select(opts);
       if (!uris || uris.length === 0) return;
 
-      let loaded = 0;
-      let lastName = '';
-      for (let i = 0; i < uris.length; i++) {
-        try {
-          const file = fs.openSync(uris[i], fs.OpenMode.READ_ONLY);
-          const stat = fs.statSync(file.fd);
-          const buf = new ArrayBuffer(Math.min(stat.size, 8 * 1024 * 1024));
-          fs.readSync(file.fd, buf);
-          fs.closeSync(file.fd);
-
-          const text = SubtitleService.decodeSubtitleBytes(buf);
-          const decoded = decodeURIComponent(uris[i]);
-          const name = decoded.substring(decoded.lastIndexOf('/') + 1);
-          this.session.addExternalTrack(SubtitleEngine.parse(text, name, uris[i]), loaded === 0);
-          lastName = name;
-          loaded++;
-        } catch (_e) {
-          // Skip unreadable files and continue importing the rest.
-        }
-      }
+      const loaded = await this.session.importLocalSubtitles(uris);
       if (loaded > 0) {
-        this.session.setEnabled(true);
-        SubtitleToast.show(this.getUIContext(), loaded > 1 ? `已加载 ${loaded} 条字幕轨道` : `已加载字幕：${lastName}`);
+        const decoded = decodeURIComponent(uris[0]);
+        const name = decoded.substring(decoded.lastIndexOf('/') + 1);
+        SubtitleToast.show(this.getUIContext(), loaded > 1 ? `已加载 ${loaded} 条字幕轨道` : `已加载字幕：${name}`);
       } else {
         SubtitleToast.show(this.getUIContext(), '加载字幕文件失败');
       }

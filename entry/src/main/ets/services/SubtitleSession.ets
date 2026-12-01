@@ -1,9 +1,11 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
 import {
   ExternalSubtitleTrack,
   MediaItem,
   MediaSource,
   PlayerTrackItem,
+  SubtitleChoice,
   SubtitleCue,
   SubtitleLanguageMode,
   SubtitleStyleValues,
@@ -15,6 +17,7 @@ import { BurnSubDetector } from './BurnSubDetector';
 import { RemoteSourceClient } from './RemoteSourceClient';
 import { SubtitleEngine } from './SubtitleEngine';
 import { OnlineSubtitleResult, SubtitleService } from './SubtitleService';
+import { SubtitleStore } from './SubtitleStore';
 
 /**
  * Player-owned capabilities the subtitle session cannot implement itself.
@@ -24,6 +27,8 @@ export class SubtitleSessionHost {
   isLocalPlayback: () => boolean = () => false;
   getPlaybackDurationMs: () => number = () => 0;
   getCacheDir: () => string = () => '';
+  /** 持久区目录（context.filesDir）：用户选定的字幕正文写这里，清缓存不会删。 */
+  getFilesDir: () => string = () => '';
   applyEmbeddedTrack: (index: number) => boolean = (_index: number) => false;
   clearEmbeddedTrack: (index: number) => void = (_index: number) => {};
   syncWatchProgress: () => void = () => {};
@@ -50,6 +55,9 @@ export class SubtitleSession {
   private store: AppStore = AppStore.getInstance();
   private host: SubtitleSessionHost | null = null;
   private mediaSource: MediaSource | undefined = undefined;
+  /** 上次为这个条目选定的字幕记录；有它时启动优先恢复，sidecar 只作备选。 */
+  private persistedChoice: SubtitleChoice | null = null;
+  private persistedTrackId: string = '';
 
   @Trace active: boolean = false;
   @Trace mediaItem: MediaItem | null = null;
@@ -157,6 +165,8 @@ export class SubtitleSession {
     this.maskYBottom = 0.96;
     this.detectingMask = false;
     this.currentCueText = '';
+    this.persistedChoice = null;
+    this.persistedTrackId = '';
     SubtitleService.stopSpeaking();
   }
 
@@ -167,6 +177,10 @@ export class SubtitleSession {
   private async loadInitialTracks(): Promise<void> {
     const item = this.mediaItem;
     if (!item) return;
+
+    // 上次选定的外挂字幕优先：正文在 filesDir，重启后直接读回，不重新搜索也不重新下载。
+    await this.restorePersistedChoice();
+    if (this.mediaItem !== item) return;
 
     // Older library entries may not carry sidecar subtitle metadata yet: probe lazily and write back.
     const forcePlexProbe = this.mediaSource?.type === 'plex';
@@ -190,7 +204,7 @@ export class SubtitleSession {
           const parsed = SubtitleEngine.parse(content, t.label, t.url);
           hilog.info(0x0001, 'PrismSub', 'sidecar loaded label=%{public}s cues=%{public}d len=%{public}d', t.label, parsed.cues.length, content.length);
           if (parsed.cues.length > 0) {
-            this.addExternalTrack(parsed, loadedSidecars === 0);
+            this.addExternalTrack(parsed, loadedSidecars === 0 && !this.persistedChoice);
             loadedSidecars++;
           }
         } catch (e) {
@@ -198,7 +212,7 @@ export class SubtitleSession {
             t.label, t.url.split('?')[0], e instanceof Error ? e.message : String(e));
         }
       }
-      if (this.externalTracks.length > 0) {
+      if (this.externalTracks.length > 0 && !this.persistedChoice) {
         let chosen = this.externalTracks[0];
         for (let i = 0; i < this.externalTracks.length; i++) {
           if (!/SDH|CC|forced/i.test(this.externalTracks[i].label)) {
@@ -214,11 +228,95 @@ export class SubtitleSession {
 
     const subUrl = item.subtitleUrl;
     if (!subUrl) return;
-    await this.loadSubtitleFromUrl(subUrl);
+    await this.loadSubtitleFromUrl(subUrl, !this.persistedChoice);
+  }
+
+  /**
+   * 恢复用户上次选定的外挂字幕（在线搜索或本地导入）。
+   * 记录还在但正文丢了（装包清理、文件被删）时清掉记录并回落到 sidecar，避免每次启动读死文件。
+   */
+  private async restorePersistedChoice(): Promise<void> {
+    const item = this.mediaItem;
+    const host = this.host;
+    if (!item || !host) return;
+    let choice: SubtitleChoice | null = null;
+    try {
+      choice = await this.store.loadSubtitleChoice(item.id);
+    } catch (e) {
+      hilog.warn(0x0001, 'PrismSub', 'read subtitle choice failed: %{public}s', e instanceof Error ? e.message : String(e));
+      return;
+    }
+    if (!choice || this.mediaItem !== item) return;
+    const filesDir = host.getFilesDir();
+    if (!filesDir) return;
+
+    try {
+      const text = SubtitleStore.read(filesDir, choice.file);
+      const track = SubtitleEngine.parse(text, choice.label, choice.originUrl);
+      if (track.cues.length === 0) {
+        throw new Error('字幕正文解析不到内容');
+      }
+      this.persistedChoice = choice;
+      this.persistedTrackId = track.id;
+      this.addExternalTrack(track, false);
+      if (choice.enabled) {
+        this.enabledTrackIds = [track.id];
+        this.enabled = true;
+      }
+      hilog.info(0x0001, 'PrismSub', 'restored subtitle label=%{public}s cues=%{public}d enabled=%{public}s',
+        track.label, track.cues.length, choice.enabled ? 'yes' : 'no');
+    } catch (e) {
+      hilog.warn(0x0001, 'PrismSub', 'restore subtitle failed file=%{public}s err=%{public}s',
+        choice.file, e instanceof Error ? e.message : String(e));
+      this.persistedChoice = null;
+      this.persistedTrackId = '';
+      this.store.clearSubtitleChoice(item.id).catch((err: Error) => {
+        hilog.warn(0x0001, 'PrismSub', 'drop stale subtitle choice failed: %{public}s', err.message);
+      });
+    }
+  }
+
+  /** 把用户刚选定的字幕正文写进 filesDir 并记到数据库；失败只影响下次恢复，不影响本次播放。 */
+  private async persistTrack(track: ExternalSubtitleTrack, text: string, source: string): Promise<void> {
+    const item = this.mediaItem;
+    const host = this.host;
+    if (!item || !host) return;
+    const filesDir = host.getFilesDir();
+    if (!filesDir) {
+      hilog.warn(0x0001, 'PrismSub', 'persist skipped: filesDir unavailable');
+      return;
+    }
+    try {
+      const file = SubtitleStore.write(filesDir, item.id, track.format, text);
+      const previous = this.persistedChoice;
+      const previousId = this.persistedTrackId;
+      // 换了一条字幕就停掉上一条记住的轨，避免两条同时叠在画面上。
+      if (previousId && previousId !== track.id && this.enabledTrackIds.indexOf(previousId) >= 0) {
+        this.enabledTrackIds = this.enabledTrackIds.filter((id: string) => id !== previousId);
+      }
+      const choice: SubtitleChoice = {
+        label: track.label,
+        lang: track.langTag,
+        format: track.format,
+        file,
+        originUrl: track.sourceUrl,
+        enabled: this.enabledTrackIds.indexOf(track.id) >= 0,
+        source
+      };
+      await this.store.saveSubtitleChoice(item.id, choice);
+      if (previous && previous.file !== file) {
+        SubtitleStore.remove(filesDir, previous.file);
+      }
+      this.persistedChoice = choice;
+      this.persistedTrackId = track.id;
+      hilog.info(0x0001, 'PrismSub', 'subtitle persisted file=%{public}s source=%{public}s', file, source);
+    } catch (e) {
+      hilog.error(0x0001, 'PrismSub', 'persist subtitle failed: %{public}s', e instanceof Error ? e.message : String(e));
+    }
   }
 
   /** Load a subtitle that was resolved dynamically at playback start (e.g. provider-specific URL). */
-  async loadSubtitleFromUrl(url: string): Promise<void> {
+  async loadSubtitleFromUrl(url: string, select: boolean = true): Promise<void> {
     if (!url) return;
     const item = this.mediaItem;
     try {
@@ -226,7 +324,7 @@ export class SubtitleSession {
       if (this.mediaItem !== item) return;
       const slash = url.lastIndexOf('/');
       const name = slash >= 0 ? decodeURIComponent(url.substring(slash + 1)) : '外挂字幕';
-      this.addExternalTrack(SubtitleEngine.parse(content, name, url));
+      this.addExternalTrack(SubtitleEngine.parse(content, name, url), select);
     } catch (_e) {
       // Non-fatal: playback continues without the sidecar subtitle.
     }
@@ -237,7 +335,7 @@ export class SubtitleSession {
     const next = this.externalTracks.slice();
     next.push(track);
     this.externalTracks = next;
-    if (this.enabledTrackIds.indexOf(track.id) < 0) {
+    if (select && this.enabledTrackIds.indexOf(track.id) < 0) {
       const ids = this.enabledTrackIds.slice();
       ids.push(track.id);
       this.enabledTrackIds = ids;
@@ -253,11 +351,41 @@ export class SubtitleSession {
       next.push(id);
     }
     this.enabledTrackIds = next;
+    this.syncPersistedEnabled();
+  }
+
+  /** 记住的那条轨被勾选/取消后同步开关，否则下次恢复还是旧状态。 */
+  private syncPersistedEnabled(): void {
+    const item = this.mediaItem;
+    const choice = this.persistedChoice;
+    if (!item || !choice || !this.persistedTrackId) return;
+    const enabled = this.enabledTrackIds.indexOf(this.persistedTrackId) >= 0;
+    if (choice.enabled === enabled) return;
+    choice.enabled = enabled;
+    this.store.saveSubtitleChoice(item.id, choice).catch((e: Error) => {
+      hilog.warn(0x0001, 'PrismSub', 'save subtitle switch failed: %{public}s', e.message);
+    });
   }
 
   removeExternalTrack(id: string): void {
     this.externalTracks = this.externalTracks.filter(t => t.id !== id);
     this.enabledTrackIds = this.enabledTrackIds.filter(t => t !== id);
+    if (this.persistedTrackId !== id) return;
+
+    // 用户明确移除的是「上次选的那条」：连同正文和记录一起删，别下次又冒出来。
+    const item = this.mediaItem;
+    const host = this.host;
+    const choice = this.persistedChoice;
+    if (host && choice) {
+      SubtitleStore.remove(host.getFilesDir(), choice.file);
+    }
+    this.persistedChoice = null;
+    this.persistedTrackId = '';
+    if (item) {
+      this.store.clearSubtitleChoice(item.id).catch((e: Error) => {
+        hilog.warn(0x0001, 'PrismSub', 'clear subtitle choice failed: %{public}s', e.message);
+      });
+    }
   }
 
   isTrackEnabled(id: string): boolean {
@@ -695,12 +823,59 @@ export class SubtitleSession {
       hilog.info(0x0001, 'PrismSub', 'online mounted cues=%{public}d textLen=%{public}d', track.cues.length, text.length);
       this.addExternalTrack(track);
       this.enabled = true;
+      await this.persistTrack(track, text, 'online');
       return track;
     } catch (e) {
       const message = e instanceof Error ? e.message : String(e);
       hilog.error(0x0001, 'PrismSub', 'online mount failed: %{public}s', message);
       throw new Error(message);
     }
+  }
+
+  /**
+   * 导入本地字幕文件：解析、挂载、并把第一份正文记成该条目的默认字幕。
+   * UI 只负责选文件，落盘与记忆都在这里，避免「导入一次下次还得再导」。
+   */
+  async importLocalSubtitles(uris: string[]): Promise<number> {
+    let loaded = 0;
+    for (let i = 0; i < uris.length; i++) {
+      try {
+        const file = fs.openSync(uris[i], fs.OpenMode.READ_ONLY);
+        const stat = fs.statSync(file.fd);
+        const buf = new ArrayBuffer(Math.min(stat.size, 8 * 1024 * 1024));
+        fs.readSync(file.fd, buf);
+        fs.closeSync(file.fd);
+
+        const text = SubtitleService.decodeSubtitleBytes(buf);
+        const decoded = decodeURIComponent(uris[i]);
+        const name = decoded.substring(decoded.lastIndexOf('/') + 1);
+        const track = SubtitleEngine.parse(text, name, uris[i]);
+        if (track.cues.length === 0) continue;
+        this.addExternalTrack(track, loaded === 0);
+        if (loaded === 0) {
+          await this.persistTrack(track, text, 'import');
+        }
+        loaded++;
+      } catch (_e) {
+        // Skip unreadable files and continue importing the rest.
+      }
+    }
+    if (loaded > 0) {
+      this.enabled = true;
+    }
+    return loaded;
+  }
+
+  /** 卡片 / 继续观看用的短标签：当前启用的外挂字幕语言，没有就用调用方兜底值。 */
+  activeSubtitleLabel(fallback: string): string {
+    if (!this.enabled) return fallback;
+    for (let i = 0; i < this.externalTracks.length; i++) {
+      const track = this.externalTracks[i];
+      if (this.enabledTrackIds.indexOf(track.id) >= 0) {
+        return this.langBadge(track.langTag);
+      }
+    }
+    return fallback;
   }
 
   // ---------------------------------------------------------------------------

@@ -300,6 +300,10 @@ struct PlayerPage {
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       return ctx ? ctx.cacheDir : '';
     };
+    host.getFilesDir = (): string => {
+      const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      return ctx ? ctx.filesDir : '';
+    };
     host.applyEmbeddedTrack = (index: number): boolean => this.applyEmbeddedTrackSelection(index);
     host.clearEmbeddedTrack = (index: number): void => this.clearEmbeddedTrackSelection(index);
     host.syncWatchProgress = (): void => this.persistProgressNow();
@@ -1760,7 +1764,7 @@ struct PlayerPage {
     this.store.saveWatchProgress({
       itemId: this.mediaItem.id,
       title: this.mediaItem.title,
-      subtitleLabel: this.mediaItem.qualityTag,
+      subtitleLabel: this.subtitle.activeSubtitleLabel(this.mediaItem.qualityTag),
       posterUrl: this.mediaItem.posterUrl,
       streamUrl: this.mediaItem.streamUrl,
       sourceId: this.mediaItem.sourceId,

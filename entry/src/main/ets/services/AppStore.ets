@@ -18,6 +18,7 @@ import {
   RemoteFileEntry,
   RouteRequest,
   SeriesGroup,
+  SubtitleChoice,
   SubtitleStyleValues,
   SubtitleTrackOption,
   ThemeMode,
@@ -42,6 +43,7 @@ import { MediaDatabase } from './MediaDatabase';
 import { NfoMetadata, NfoParser } from './NfoParser';
 import { PlexClient } from './PlexClient';
 import { RemoteSourceClient } from './RemoteSourceClient';
+import { SubtitleStore } from './SubtitleStore';
 import { TmdbCandidate, TmdbScraper } from './TmdbScraper';
 import { WebDavClient } from './WebDavClient';
 import { YouTubeClient } from './YouTubeClient';
@@ -218,6 +220,7 @@ export class AppStore {
       // Ignore
     }
     if (ids.length > 0) {
+      await this.removeSubtitleFiles(ids);
       await this.db.deleteMediaItems(ids);
       await this.db.deleteWatchHistoryItems(ids);
       await this.reloadAllData();
@@ -889,6 +892,11 @@ export class AppStore {
   }
 
   async deleteSource(sourceId: string): Promise<void> {
+    const ids: string[] = [];
+    for (let i = 0; i < this.mediaItems.length; i++) {
+      if (this.mediaItems[i].sourceId === sourceId) ids.push(this.mediaItems[i].id);
+    }
+    await this.removeSubtitleFiles(ids);
     await this.db.deleteSource(sourceId);
     await this.reloadAllData();
   }
@@ -906,6 +914,7 @@ export class AppStore {
     for (let i = 0; i < this.mediaItems.length; i++) {
       if (this.mediaItems[i].sourceId === sourceId) ids.push(this.mediaItems[i].id);
     }
+    await this.removeSubtitleFiles(ids);
     await this.db.clearSourceMediaItems(sourceId);
     if (ids.length > 0) await this.db.deleteWatchHistoryItems(ids);
     await this.reloadAllData();
@@ -1576,7 +1585,33 @@ export class AppStore {
     }
   }
 
-  /** 只清空缓存目录（封面、字幕、分享图等）；媒体文件不进 app 存储。 */
+  // ---------------------------------------------------------------- 用户字幕记忆
+
+  /** 该条目上次选定的外挂字幕；没有记录或记录损坏都返回 null。 */
+  async loadSubtitleChoice(itemId: string): Promise<SubtitleChoice | null> {
+    return SubtitleStore.parse(await this.db.getSubtitleChoice(itemId));
+  }
+
+  async saveSubtitleChoice(itemId: string, choice: SubtitleChoice): Promise<void> {
+    await this.db.setSubtitleChoice(itemId, JSON.stringify(choice));
+  }
+
+  async clearSubtitleChoice(itemId: string): Promise<void> {
+    await this.db.deleteSubtitleChoice(itemId);
+  }
+
+  /** 条目即将从库里删除：先按记录清掉 filesDir 里的字幕正文，避免留下孤儿文件。 */
+  private async removeSubtitleFiles(itemIds: string[]): Promise<void> {
+    const ctx = this.context;
+    if (!ctx || itemIds.length === 0) return;
+    const raws = await this.db.listSubtitleChoices(itemIds);
+    for (let i = 0; i < raws.length; i++) {
+      const choice = SubtitleStore.parse(raws[i]);
+      if (choice) SubtitleStore.remove(ctx.filesDir, choice.file);
+    }
+  }
+
+  /** 只清空缓存目录（封面、分享图、临时解压等）；媒体文件与已选字幕不进这里。 */
   async clearCache(): Promise<number> {
     if (!this.context) return 0;
     const before = await LocalStorageUsage.collect(this.context);

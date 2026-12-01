@@ -145,6 +145,14 @@ export class MediaDatabase {
     } catch (_e) {
       // Columns already exist
     }
+    // 用户选定的外挂字幕单独成表：media_items 是 ON_CONFLICT_REPLACE 重写，挂在它上面的
+    // 列每次重新扫描都会被抹掉；字幕记录必须和扫描解耦。
+    await this.rdb.executeSql(`
+      CREATE TABLE IF NOT EXISTS subtitle_choices (
+        item_id TEXT PRIMARY KEY,
+        choice_json TEXT NOT NULL DEFAULT ''
+      )
+    `);
     await this.rdb.executeSql(`
       CREATE TABLE IF NOT EXISTS hidden_folders (
         id TEXT PRIMARY KEY,
@@ -257,6 +265,75 @@ export class MediaDatabase {
     await this.rdb.update(bucket, predicates);
   }
 
+  // ---------------------------------------------------------------- 用户字幕记忆
+
+  async getSubtitleChoice(itemId: string): Promise<string> {
+    if (!this.rdb) return '';
+    const predicates = new relationalStore.RdbPredicates('subtitle_choices');
+    predicates.equalTo('item_id', itemId);
+    const rs = await this.rdb.query(predicates, ['choice_json']);
+    try {
+      if (!rs.goToNextRow()) return '';
+      return rs.getString(rs.getColumnIndex('choice_json')) || '';
+    } finally {
+      rs.close();
+    }
+  }
+
+  async setSubtitleChoice(itemId: string, json: string): Promise<void> {
+    if (!this.rdb) return;
+    const bucket: relationalStore.ValuesBucket = {
+      'item_id': itemId,
+      'choice_json': json
+    };
+    await this.rdb.insert('subtitle_choices', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
+  }
+
+  async deleteSubtitleChoice(itemId: string): Promise<void> {
+    if (!this.rdb) return;
+    const predicates = new relationalStore.RdbPredicates('subtitle_choices');
+    predicates.equalTo('item_id', itemId);
+    await this.rdb.delete(predicates);
+  }
+
+  /** 批量取记录，用于删除条目时清掉对应的字幕正文文件。 */
+  async listSubtitleChoices(itemIds: string[]): Promise<string[]> {
+    if (!this.rdb || itemIds.length === 0) return [];
+    const out: string[] = [];
+    for (let i = 0; i < itemIds.length; i += 500) {
+      const predicates = new relationalStore.RdbPredicates('subtitle_choices');
+      predicates.in('item_id', itemIds.slice(i, i + 500));
+      const rs = await this.rdb.query(predicates, ['choice_json']);
+      try {
+        while (rs.goToNextRow()) {
+          const raw = rs.getString(rs.getColumnIndex('choice_json'));
+          if (raw) out.push(raw);
+        }
+      } finally {
+        rs.close();
+      }
+    }
+    return out;
+  }
+
+  private async deleteSubtitleChoicesByItems(itemIds: string[]): Promise<void> {
+    if (!this.rdb || itemIds.length === 0) return;
+    for (let i = 0; i < itemIds.length; i += 500) {
+      const predicates = new relationalStore.RdbPredicates('subtitle_choices');
+      predicates.in('item_id', itemIds.slice(i, i + 500));
+      await this.rdb.delete(predicates);
+    }
+  }
+
+  /** 必须在 media_items 行被删之前调用，子查询才拿得到条目 id。 */
+  private async deleteSubtitleChoicesBySource(sourceId: string): Promise<void> {
+    if (!this.rdb) return;
+    await this.rdb.executeSql(
+      'DELETE FROM subtitle_choices WHERE item_id IN (SELECT id FROM media_items WHERE source_id = ?)',
+      [sourceId]
+    );
+  }
+
   async getFlag(key: string): Promise<boolean> {
     if (!this.prefs) return false;
     return await this.prefs.get(key, false) as boolean;
@@ -346,6 +423,7 @@ export class MediaDatabase {
 
   async clearSourceMediaItems(sourceId: string): Promise<void> {
     if (!this.rdb) return;
+    await this.deleteSubtitleChoicesBySource(sourceId);
     const itemPred = new relationalStore.RdbPredicates('media_items');
     itemPred.equalTo('source_id', sourceId);
     await this.rdb.delete(itemPred);
@@ -357,6 +435,7 @@ export class MediaDatabase {
     srcPred.equalTo('id', sourceId);
     await this.rdb.delete(srcPred);
 
+    await this.deleteSubtitleChoicesBySource(sourceId);
     const itemPred = new relationalStore.RdbPredicates('media_items');
     itemPred.equalTo('source_id', sourceId);
     await this.rdb.delete(itemPred);
@@ -535,6 +614,7 @@ export class MediaDatabase {
   /** 批量删除媒体条目；分批避免 SQL 变量数上限 */
   async deleteMediaItems(ids: string[]): Promise<void> {
     if (!this.rdb || ids.length === 0) return;
+    await this.deleteSubtitleChoicesByItems(ids);
     for (let i = 0; i < ids.length; i += 500) {
       const pred = new relationalStore.RdbPredicates('media_items');
       pred.in('id', ids.slice(i, i + 500));
