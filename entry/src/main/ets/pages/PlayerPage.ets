@@ -133,7 +133,9 @@ struct PlayerPage {
   @Local bufferedEndMs: number = 0;
   @Local playerBufferedMs: number = 0;
   @Local cacheBitmap: string = '';
+  private streamTotalBytes: number = 0;
   private playerBufferedAtPos: number = 0;
+  private playerBufferedAtWall: number = 0;
   private cachedSeekUntilMs: number = 0;
   private nativeVideoOnly: boolean = false;
   private nativeEverPlayed: boolean = false;
@@ -163,6 +165,7 @@ struct PlayerPage {
   /** 前方连续缓存按当前倍速还能播的秒数（内存 + 磁盘合计） */
   @Local bufferAheadSec: number = 0;
   @Local bufferState: string = '稳定';
+  @Local bufferFromProxy: boolean = false;
   private bufferLowSince: number = 0;
   private supplyWarned: boolean = false;
   private supplyLowSince: number = 0;
@@ -580,6 +583,8 @@ struct PlayerPage {
     this.clearAc3Timer();
     this.playerBufferedMs = 0;
     this.playerBufferedAtPos = 0;
+    this.playerBufferedAtWall = 0;
+    this.streamTotalBytes = 0;
 
     let resolved: ResolvedPlaybackUrl;
     try {
@@ -680,6 +685,7 @@ struct PlayerPage {
           // AVPlayer 自报「缓存数据还能播多久」毫秒，这是真正的可播缓冲
           this.playerBufferedMs = Math.max(0, ev.bufferingValue || 0);
           this.playerBufferedAtPos = this.positionMs;
+          this.playerBufferedAtWall = Date.now();
         }
       } else if (ev.type === 'tracksReady') {
         this.refreshNativeTracks();
@@ -1194,6 +1200,7 @@ struct PlayerPage {
     this.positionMs = clamped;
     this.playerBufferedMs = 0;
     this.playerBufferedAtPos = clamped;
+    this.playerBufferedAtWall = 0;
     this.resetBufferHealth();
     hilog.info(0x0001, 'PrismSeek', 'seekTo %{public}d engine=%{public}s', Math.round(clamped), this.engineMode);
     const inCache = this.bufferedEndMs > 0 && clamped >= this.bufferedStartMs - 500 &&
@@ -1284,20 +1291,32 @@ struct PlayerPage {
 
       if (this.activeStreamId) {
         try {
-          const st = prismNative.getProxyStats(this.activeStreamId);
+          const estimateByte = (this.streamTotalBytes > 0 && this.durationMs > 0)
+            ? Math.floor((this.positionMs / this.durationMs) * this.streamTotalBytes)
+            : -1;
+          const st = prismNative.getProxyStats(this.activeStreamId, estimateByte);
+          if (st.totalSize > 0) this.streamTotalBytes = st.totalSize;
           const totalReq = st.cacheHits + st.cacheMisses;
           const pct = totalReq > 0 ? Math.round((st.cacheHits / totalReq) * 100) : 0;
           this.proxyHitRate = `${pct}% (${st.cacheHits}/${totalReq})`;
           this.proxyBytesText = Formatters.formatBytes(st.bytesServed);
           this.proxyResolvedUrl = st.resolvedUrl;
           this.bufferedAheadBytes = st.bufferedAheadBytes;
+          let usedPlayerBuffer = false;
+          this.bufferFromProxy = false;
           if (this.engineMode === 'native_hw' && this.playerBufferedMs > 0) {
-            // 以 AVPlayer 的可播缓存为准：它才是用户真正还能连续看多久
+            // type=4 是快照，不是持续更新：超过 3s 或剩余不足 0.5s 就回退代理
+            const fresh = Date.now() - this.playerBufferedAtWall < 3000;
             const elapsed = Math.max(0, this.positionMs - this.playerBufferedAtPos);
             const remain = Math.max(0, this.playerBufferedMs - elapsed);
-            this.bufferedStartMs = this.positionMs;
-            this.bufferedEndMs = Math.min(this.durationMs, this.positionMs + remain);
-          } else if (st.totalSize > 0 && this.durationMs > 0) {
+            if (fresh && remain > 500) {
+              this.bufferedStartMs = this.positionMs;
+              this.bufferedEndMs = Math.min(this.durationMs, this.positionMs + remain);
+              usedPlayerBuffer = true;
+            }
+          }
+          if (!usedPlayerBuffer && st.totalSize > 0 && this.durationMs > 0) {
+            this.bufferFromProxy = true;
             this.bufferedStartMs = Math.max(0, Math.min(this.durationMs,
               (st.bufferedStartBytes / st.totalSize) * this.durationMs));
             this.bufferedEndMs = Math.max(0, Math.min(this.durationMs,
@@ -1479,7 +1498,8 @@ struct PlayerPage {
       this.bufferLowSince = 0;
       return;
     }
-    if (this.engineMode === 'native_hw' && this.playerBufferedMs <= 0) {
+    if (this.engineMode === 'native_hw' && this.playerBufferedMs <= 0 &&
+        this.bufferAheadSec <= 0.5) {
       this.bufferState = '未就绪';
       this.bufferLowSince = 0;
       return;
@@ -1508,7 +1528,7 @@ struct PlayerPage {
    */
   private bufferTargetSec(): number {
     if (this.contentMbps <= 0) return 8;
-    return Math.max(4, Math.min(30, (40 * 8) / this.contentMbps));
+    return Math.max(4, Math.min(20, (40 * 8) / this.contentMbps));
   }
 
   /** OSD 用：缓冲余量本身就是健康度，达到播放器队列目标算充裕，低于 3s 快卡。 */
@@ -2548,7 +2568,7 @@ struct PlayerPage {
             .fontSize(11).fontColor(Color.White)
           if (this.contentMbps > 0) {
             // 用户只需要两个可行动量：缓冲还能撑几秒；上游是否低于码率。
-            Text(`${this.bufferState} · 可播 ${this.bufferAheadText()}/${this.bufferTargetSec().toFixed(0)}s · 上游/码率 ${this.prefetchMbps.toFixed(1)}/${this.contentMbps.toFixed(1)} Mbps`)
+            Text(`${this.bufferState} · ${this.bufferFromProxy ? `缓存 ${this.bufferAheadText()}` : `可播 ${this.bufferAheadText()}/${this.bufferTargetSec().toFixed(0)}s`} · 上游/码率 ${this.prefetchMbps.toFixed(1)}/${this.contentMbps.toFixed(1)} Mbps`)
               .fontSize(11)
               .fontColor(this.bufferHealthColor())
               .maxLines(1)
