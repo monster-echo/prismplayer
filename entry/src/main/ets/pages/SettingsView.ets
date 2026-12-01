@@ -14,7 +14,6 @@ import { ThemeMode } from '../common/Types';
 @ComponentV2
 export struct SettingsView {
   @Param breakpoint: BreakpointType = 'sm';
-  @Param onOpenDecoderPrefs: () => void = () => {};
   @Param onOpenCachePrefs: () => void = () => {};
   @Param onOpenSubtitlePrefs: () => void = () => {};
   @Param onOpenShortcuts: () => void = () => {};
@@ -338,13 +337,6 @@ export struct SettingsView {
             .padding({ left: 4 })
 
           Column() {
-            this.settingNavRow(
-              $r('app.media.ic_codec_hw'),
-              '视频解码与硬解路由',
-              this.store.settings.preferHardwareDecode ? '优先硬解' : 'FFmpeg 软解',
-              () => this.onOpenDecoderPrefs()
-            )
-            Divider().color($r('app.color.divider')).margin({ left: 62 })
             this.settingNavRow(
               $r('app.media.ic_cache_proxy'),
               '网络预读与缓存',

@@ -164,12 +164,16 @@ void CallJsPlayerEvent(napi_env env, napi_value jsCallback, void* /*context*/, v
 
 // --- Stream Proxy NAPI ---
 napi_value StartStreamProxy(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
+    size_t argc = 3;
+    napi_value args[3];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t mb = 64;
+    int32_t diskMb = 0;
+    std::string diskDir;
     if (argc >= 1) napi_get_value_int32(env, args[0], &mb);
-    int port = prism::StreamRangeProxy::Instance().Start(mb);
+    if (argc >= 2) diskDir = GetStringArg(env, args[1]);
+    if (argc >= 3) napi_get_value_int32(env, args[2], &diskMb);
+    int port = prism::StreamRangeProxy::Instance().Start(mb, diskDir, diskMb);
     napi_value ret;
     napi_create_int32(env, port, &ret);
     return ret;
@@ -220,13 +224,43 @@ napi_value UnregisterProxyStream(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+napi_value GetProxyCacheBitmap(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string bitmap;
+    if (argc >= 3) {
+        int64_t start = 0;
+        int32_t count = 0;
+        napi_get_value_int64(env, args[1], &start);
+        napi_get_value_int32(env, args[2], &count);
+        bitmap = prism::StreamRangeProxy::Instance().GetCacheBitmap(GetStringArg(env, args[0]), start, count);
+    }
+    napi_value ret;
+    napi_create_string_utf8(env, bitmap.c_str(), bitmap.size(), &ret);
+    return ret;
+}
+
+napi_value ClearProxyDiskCache(napi_env env, napi_callback_info /*info*/) {
+    prism::StreamRangeProxy::Instance().ClearDiskCache();
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 napi_value GetProxyStats(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
+    size_t argc = 2;
+    napi_value args[2];
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     prism::StreamStats st;
     if (argc >= 1) {
-        st = prism::StreamRangeProxy::Instance().GetStats(GetStringArg(env, args[0]));
+        int64_t fromByte = -1;
+        if (argc >= 2) {
+            napi_valuetype t = napi_undefined;
+            napi_typeof(env, args[1], &t);
+            if (t == napi_number) napi_get_value_int64(env, args[1], &fromByte);
+        }
+        st = prism::StreamRangeProxy::Instance().GetStats(GetStringArg(env, args[0]), fromByte);
     }
     napi_value obj;
     napi_create_object(env, &obj);
@@ -235,6 +269,13 @@ napi_value GetProxyStats(napi_env env, napi_callback_info info) {
     SetInt64Prop(env, obj, "cacheMisses", st.cacheMisses);
     SetInt64Prop(env, obj, "cachedBytes", st.cachedBytes);
     SetInt64Prop(env, obj, "totalSize", st.totalSize);
+    SetInt64Prop(env, obj, "lastReadPos", st.lastReadPos);
+    SetInt64Prop(env, obj, "bufferedAheadBytes", st.bufferedAheadBytes);
+    SetInt64Prop(env, obj, "bufferedStartBytes", st.bufferedStartBytes);
+    SetInt64Prop(env, obj, "bufferedEndBytes", st.bufferedEndBytes);
+    SetInt64Prop(env, obj, "upstreamBytes", st.upstreamBytes);
+    SetInt64Prop(env, obj, "diskBytes", st.diskBytes);
+    SetInt64Prop(env, obj, "diskCacheBytes", st.diskCacheBytes);
     SetStrProp(env, obj, "resolvedUrl", st.resolvedUrl);
     return obj;
 }
@@ -891,6 +932,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"registerProxyStream", nullptr, RegisterProxyStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"unregisterProxyStream", nullptr, UnregisterProxyStream, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getProxyStats", nullptr, GetProxyStats, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"clearProxyDiskCache", nullptr, ClearProxyDiskCache, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getProxyCacheBitmap", nullptr, GetProxyCacheBitmap, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHttpsFetchHandler", nullptr, SetHttpsFetchHandler, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"resolveHttpsChunk", nullptr, ResolveHttpsChunk, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"createPlayer", nullptr, CreatePlayer, nullptr, nullptr, nullptr, napi_default, nullptr},

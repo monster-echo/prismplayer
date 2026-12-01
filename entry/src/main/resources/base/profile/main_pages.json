@@ -9,7 +9,6 @@
     "pages/SourceBrowserPage",
     "pages/SourceFormPage",
     "pages/ProStorePage",
-    "pages/DecoderPrefsPage",
     "pages/CachePrefsPage",
     "pages/SubtitlePrefsPage",
     "pages/ShortcutsPage",

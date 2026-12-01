@@ -289,7 +289,8 @@ export class AppStore {
             });
         }
       );
-      this.proxyPort = prismNative.startStreamProxy(this.settings.cacheBudgetMb);
+      const diskDir = this.context ? `${this.context.filesDir}/media_cache` : '';
+      this.proxyPort = prismNative.startStreamProxy(64, diskDir, 2048);
       this.proxyStarted = this.proxyPort > 0;
     } catch (_e) {
       this.proxyPort = 0;
@@ -1282,7 +1283,8 @@ export class AppStore {
       const viewPicker = new photoAccessHelper.PhotoViewPicker();
       const opts = new photoAccessHelper.PhotoSelectOptions();
       opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE;
-      opts.maxSelectNumber = 20;
+      // 相机素材一次通常几十段，给足批量选择上限，少跑几趟导入
+      opts.maxSelectNumber = 50;
       const picked = await viewPicker.select(opts);
       uris = picked && picked.photoUris ? picked.photoUris : [];
     } catch (e) {
@@ -1578,6 +1580,7 @@ export class AppStore {
   async clearCache(): Promise<number> {
     if (!this.context) return 0;
     const before = await LocalStorageUsage.collect(this.context);
+    prismNative.clearProxyDiskCache();
     AppStore.removeDirContents(this.context.cacheDir, 0);
     hilog.info(0x0001, 'PrismStorage', 'cache cleared bytes=%{public}d', before.cacheBytes);
     return before.cacheBytes;

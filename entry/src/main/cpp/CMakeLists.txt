@@ -45,10 +45,13 @@ add_library(prismplayer SHARED
     rar_archive.cpp
     xcomponent_bridge.cpp
     smb2_client.cpp
+    disk_cache.cpp
     stream_proxy.cpp
     player_engine.cpp
     metadata_probe.cpp
 )
+
+target_compile_definitions(prismplayer PRIVATE _FILE_OFFSET_BITS=64)
 
 target_link_libraries(prismplayer PUBLIC
     unrar

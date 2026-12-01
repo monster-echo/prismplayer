@@ -67,6 +67,10 @@ export class CodecCapability {
   /** 设备上实际使用的硬解器名称；没有则空串，可直接展示到技术统计。 */
   static decoderName(mime: string): string {
     if (!mime) return '';
+    const cached = CodecCapability.names.get(mime);
+    if (cached) return cached;
+    // 统一硬解优先后，路由不再预查能力；这里只为 OSD 取一次解码器名
+    CodecCapability.supportsHardware(mime);
     return CodecCapability.names.get(mime) || '';
   }
 }

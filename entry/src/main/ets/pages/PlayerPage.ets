@@ -8,6 +8,7 @@ import {
   IjkMediaPlayer,
   OnCompletionListener,
   OnErrorListener,
+  OnInfoListener,
   OnPreparedListener,
   OnVideoSizeChangedListener
 } from '@ohos/ijkplayer';
@@ -25,7 +26,6 @@ import {
   PlayerTrackItem,
   SubtitleCue,
   SubtitlePageRoute,
-  DecodeRoutingDecision,
 } from '../common/Types';
 import { SubtitleOverlay } from '../components/SubtitleOverlay';
 import { SubtitleMaskBand } from '../components/SubtitleMaskBand';
@@ -127,23 +127,47 @@ struct PlayerPage {
   @Local proxyHitRate: string = '0%';
   @Local proxyBytesText: string = '0 MB';
   @Local proxyResolvedUrl: string = '';
-  @Local decodeRouteReason: string = '';
+  /** 进度条缓冲段：当前读点前方连续缓存的字节/终点毫秒 */
+  @Local bufferedAheadBytes: number = 0;
+  @Local bufferedStartMs: number = 0;
+  @Local bufferedEndMs: number = 0;
+  @Local playerBufferedMs: number = 0;
+  @Local cacheBitmap: string = '';
+  private playerBufferedAtPos: number = 0;
+  private cachedSeekUntilMs: number = 0;
+  private nativeVideoOnly: boolean = false;
+  private nativeEverPlayed: boolean = false;
+  private pendingAc3Index: number = -1;
+  private ac3Timer: number = -1;
+  private ac3WaitStart: number = 0;
+  private nativeResolvedUrl: string = '';
+  private audioCompanion: IjkMediaPlayer | null = null;
+  private audioCompanionReady: boolean = false;
+  private audioCompanionStarting: boolean = false;
+  private lastAudioSyncAt: number = 0;
+  /** 上游拉取速度（含预取），和播放消费分开统计 */
+  @Local prefetchMbps: number = 0;
+  /** 一级缓存（RAM）与二级缓存（磁盘）占用 */
+  @Local ramCacheBytes: number = 0;
+  @Local diskCacheBytes: number = 0;
+  private prefetchSampleBytes: number = 0;
+  private prefetchSampleAt: number = 0;
+  /** 当前解码路由的真实原因：只在回落/换轨时写入，默认硬解时为空 */
+  @Local routeReason: string = '';
   /** 当前片源推断出的编码 mime，用于设备硬解能力查询与 OSD 展示 */
   @Local activeCodecMime: string = '';
 
-  // ---- 网络评分：实测吞吐 / 内容码率 ----
-  /** 实测下行（Mbps），按 1 秒窗口平滑 */
-  @Local netMbps: number = 0;
+  // ---- 卡顿判据：读点前方缓存还能撑几秒，而不是瞬时网速 ----
   /** 内容平均码率（Mbps），由文件大小与时长推算 */
   @Local contentMbps: number = 0;
-  /** 评分 = 实测 / 码率；<1 表示供不上实时播放 */
-  @Local netScore: number = 0;
-  @Local netWarningShown: boolean = false;
-  private sampleBytes: number = 0;
-  private sampleAtMs: number = 0;
-  private lowScoreStreak: number = 0;
-  /** 滚动窗口 [时刻ms, 累计字节]，用于算 30s 平均吞吐 */
-  private netSamples: Array<[number, number]> = [];
+  /** 前方连续缓存按当前倍速还能播的秒数（内存 + 磁盘合计） */
+  @Local bufferAheadSec: number = 0;
+  @Local bufferState: string = '稳定';
+  private bufferLowSince: number = 0;
+  private supplyWarned: boolean = false;
+  private supplyLowSince: number = 0;
+  /** 起播/跳转时刻：前 8 秒还在填缓冲，低缓冲不算故障 */
+  private bufferEpochAt: number = 0;
   @Local isFavorite: boolean = false;
   @Local playlist: MediaItem[] = [];
   @Local showQueue: boolean = false;
@@ -173,6 +197,12 @@ struct PlayerPage {
 
   private tickTimer: number = -1;
   private hideControlsTimer: number = -1;
+  /** 硬解启动看门狗：DTS/TrueHD 这类系统不支持的音轨不会报 error，只会一直不出画面。 */
+  private nativeStartTimer: number = -1;
+  /** 位置推进看门狗：部分流不上报缓冲事件，只能靠位置停住来判定卡顿。 */
+  private lastPlayPosMs: number = -1;
+  private lastPlayPosAt: number = 0;
+  private stallBuffering: boolean = false;
   private avSession: AVSessionService = new AVSessionService();
   private nativeController: XComponentController = new XComponentController();
   private ijkController: XComponentController = new XComponentController();
@@ -208,24 +238,16 @@ struct PlayerPage {
       this.isFavorite = rawParams.item.isFavorite === true;
       this.playlist = rawParams.playlist && rawParams.playlist.length > 0 ? rawParams.playlist : [];
     }
+    // 统一硬解优先：不再按封装/音轨预判软解，所有格式先交给系统 AVPlayer；
+    // 硬解报错时由 native error 分支自动切到 FFmpeg，并保留当前播放位置。
+    this.engineMode = 'native_hw';
     if (this.mediaItem) {
-      const codecMime: string = CodecCapability.hintMime(this.mediaItem);
-      const route: DecodeRoutingDecision = Formatters.selectDecodeEngine(
-        this.mediaItem,
-        this.store.settings.preferHardwareDecode,
-        this.store.settings.hardwareSupportedFormats,
-        codecMime,
-        (mime: string) => CodecCapability.supportsHardware(mime)
-      );
-      this.engineMode = route.engine;
-      this.decodeRouteReason = route.reason;
-      this.activeCodecMime = codecMime;
-    } else {
-      this.engineMode = this.store.settings.preferHardwareDecode ? 'native_hw' : 'ffmpeg_sw';
-    }
-    if (this.mediaItem && this.mediaItem.sourceType === 'bilibili') {
-      // B 站 CDN 校验 Referer，只有 ijk 可注入自定义头，强制软解引擎
-      this.engineMode = 'ffmpeg_sw';
+      this.activeCodecMime = CodecCapability.hintMime(this.mediaItem);
+      if (this.mediaItem.sourceType === 'bilibili') {
+        // B 站 CDN 校验 Referer，只有 ijk 可注入自定义头，这条源仍直连软解
+        this.engineMode = 'ffmpeg_sw';
+        this.routeReason = 'B 站直链需 Referer';
+      }
     }
 
     // Launch params only override subtitle state when explicitly meaningful; the session
@@ -430,6 +452,13 @@ struct PlayerPage {
       return { url: rawUrl, isLocalFd: false };
     }
 
+    // Plex 流媒体端点对部分客户端会限速；download=1 走原文件直下路径。
+    // 仅对 /library/parts/ 生效，失败时仍由代理按普通 Range 处理。
+    if (this.mediaItem.sourceType === 'plex' && rawUrl.includes('/library/parts/') &&
+        !rawUrl.includes('download=1')) {
+      rawUrl += (rawUrl.includes('?') ? '&' : '?') + 'download=1';
+    }
+
     // Route progressive network / SMB / Plex / Emby / S3 / WebDAV / Alist URL through C++ Range-Caching Proxy
     const streamId = `s_${Date.now()}`;
     this.activeStreamId = streamId;
@@ -439,6 +468,11 @@ struct PlayerPage {
   }
 
   private teardownPlayers(): void {
+    this.clearAc3Timer();
+    this.releaseAudioCompanion();
+    this.nativeVideoOnly = false;
+    this.nativeResolvedUrl = '';
+    this.clearNativeStartWatchdog();
     if (this.nativePlayerId > 0) {
       try {
         prismNative.stopPlayer(this.nativePlayerId);
@@ -533,9 +567,15 @@ struct PlayerPage {
   private async startNativeEngine(): Promise<void> {
     if (!this.mediaItem || !this.nativeSurfaceReady) return;
     this.teardownPlayers();
+    this.resetBufferHealth();
     this.errorBanner = '';
     this.isBuffering = true;
     this.appliedStartSeek = false;
+    this.nativeEverPlayed = false;
+    this.pendingAc3Index = -1;
+    this.clearAc3Timer();
+    this.playerBufferedMs = 0;
+    this.playerBufferedAtPos = 0;
 
     let resolved: ResolvedPlaybackUrl;
     try {
@@ -549,15 +589,26 @@ struct PlayerPage {
       return;
     }
 
+    this.nativeResolvedUrl = resolved.url;
     const pid = prismNative.createPlayer();
     this.nativePlayerId = pid;
+    prismNative.setPlayerVolume(pid, this.muted ? 0 : this.volume);
     prismNative.bindSurface(pid, 'prism_video_surface');
     prismNative.setPlayerEventCallback(pid, (ev) => {
       if (this.nativePlayerId !== pid) return;
       if (ev.type === 'state') {
         // 2: PREPARED, 3: PLAYING, 4: PAUSED, 6: COMPLETED
         if (ev.state === 2) {
-          this.isBuffering = false;
+          // 系统硬解不支持 DTS/TrueHD/AC3，且不会报 error，只会停在 prepared；
+          // 在起播前按真实音轨信息回落，避免用户看到无提示的黑屏/缓冲。
+          if (this.nativeShouldFallbackForAudio(pid)) {
+            this.clearNativeStartWatchdog();
+            this.showBriefToast('没有系统可解的音轨，切换软解');
+            this.switchEngine('ffmpeg_sw', '音轨系统不可解');
+            return;
+          }
+          // PREPARED 只是解封装完成，首帧/首段数据还没到；此处收起提示会出现
+          // 「黑屏无提示」，等 PLAYING 再收。
           if (this.startPosMs > 2000 && !this.appliedStartSeek) {
             this.appliedStartSeek = true;
             prismNative.seekPlayer(pid, this.startPosMs, 2);
@@ -569,14 +620,25 @@ struct PlayerPage {
           this.refreshNativeTracks();
           this.applyResumeTrackSelection();
         } else if (ev.state === 3) {
+          this.clearNativeStartWatchdog();
+          this.nativeEverPlayed = true;
           this.isPlaying = true;
+          if (this.pendingAc3Index >= 0) {
+            this.scheduleAc3Select(pid);
+          }
           this.isBuffering = false;
+          if (this.audioCompanionReady && this.audioCompanion) {
+            try { this.audioCompanion.start(); } catch (_e) { /* ignore */ }
+          }
           this.setWindowKeepScreenOn(true);
           this.syncAVSession();
           this.syncLivePlayback();
           this.syncPcSurface();
         } else if (ev.state === 4 || ev.state === 5) {
           this.isPlaying = false;
+          if (this.audioCompanionReady && this.audioCompanion) {
+            try { this.audioCompanion.pause(); } catch (_e) { /* ignore */ }
+          }
           this.setWindowKeepScreenOn(false);
           this.syncAVSession();
           this.syncLivePlayback();
@@ -584,6 +646,8 @@ struct PlayerPage {
           this.syncPcSurface();
         } else if (ev.state === 6) {
           this.isPlaying = false;
+          this.isBuffering = false;
+          this.releaseAudioCompanion();
           this.persistProgressNow(true);
           this.onPlaybackCompleted();
         }
@@ -595,16 +659,39 @@ struct PlayerPage {
         this.videoWidth = ev.width || this.videoWidth;
         this.videoHeight = ev.height || this.videoHeight;
       } else if (ev.type === 'buffering') {
-        this.isBuffering = ev.bufferingType === 1;
+        // 1=START / 2=END 才是缓冲起止；3=百分比、4=可播缓存时长是过程中的
+        // 进度回调，用它们覆盖状态会让「正在缓冲」只闪一下。
+        if (ev.bufferingType === 1) {
+          if (Date.now() >= this.cachedSeekUntilMs) this.isBuffering = true;
+          if (this.audioCompanionReady && this.audioCompanion) {
+            try { this.audioCompanion.pause(); } catch (_e) { /* ignore */ }
+          }
+        } else if (ev.bufferingType === 2) {
+          this.cachedSeekUntilMs = 0;
+          this.isBuffering = false;
+          if (this.audioCompanionReady && this.audioCompanion && this.isPlaying) {
+            try { this.audioCompanion.start(); } catch (_e) { /* ignore */ }
+          }
+        } else if (ev.bufferingType === 4) {
+          // AVPlayer 自报「缓存数据还能播多久」毫秒，这是真正的可播缓冲
+          this.playerBufferedMs = Math.max(0, ev.bufferingValue || 0);
+          this.playerBufferedAtPos = this.positionMs;
+        }
       } else if (ev.type === 'tracksReady') {
         this.refreshNativeTracks();
+        if (this.nativeShouldFallbackForAudio(pid)) {
+          this.clearNativeStartWatchdog();
+          this.showBriefToast('没有系统可解的音轨，切换软解');
+          this.switchEngine('ffmpeg_sw', '音轨系统不可解');
+        }
       } else if (ev.type === 'error') {
+        this.clearNativeStartWatchdog();
         this.isBuffering = false;
         this.isPlaying = false;
         hilog.error(0x0001, 'PrismPlay', 'native error code=%{public}d msg=%{public}s src=%{public}s pos=%{public}d',
           ev.errorCode || 0, this.sanitize(ev.errorMsg || ''), this.sourceTag(), this.positionMs);
         this.showBriefToast('正在切换至兼容解码模式...');
-        this.switchEngine('ffmpeg_sw');
+        this.switchEngine('ffmpeg_sw', `硬解报错 ${ev.errorCode || 0}`);
       }
     });
 
@@ -626,11 +713,195 @@ struct PlayerPage {
 
     prismNative.preparePlayer(pid);
     this.startAVSession();
+    // 不再用固定 25s 猜“硬解失败”：4K/65Mbps 起播可能更久，25s 会把正常硬解
+    // 降级到 FFmpeg 4K 软解。音频兼容性在 prepared 按真实 mime 判断，视频错误走 error 回调。
+  }
+
+  private clearNativeStartWatchdog(): void {
+    if (this.nativeStartTimer >= 0) {
+      clearTimeout(this.nativeStartTimer);
+      this.nativeStartTimer = -1;
+    }
+  }
+
+  private armNativeStartWatchdog(pid: number): void {
+    this.clearNativeStartWatchdog();
+    // Plex 首块/尾块各可能 3.7s，叠加 seek 后 4K 起播会超过 12s；25s 才算硬解挂起。
+    this.nativeStartTimer = setTimeout(() => {
+      this.nativeStartTimer = -1;
+      if (this.nativePlayerId !== pid || this.isPlaying) return;
+      // 已经出过画面就不允许再降级 4K 软解；宁可继续缓冲，也不切 FFmpeg
+      if (this.nativeEverPlayed) {
+        hilog.warn(0x0001, 'PrismPlay', 'native start timeout ignored: already played');
+        return;
+      }
+      hilog.warn(0x0001, 'PrismPlay', 'native start timeout, fallback to ffmpeg');
+      this.showBriefToast('硬解启动超时，切换软解');
+      this.startPosMs = this.positionMs > 2000 ? this.positionMs : this.startPosMs;
+      this.switchEngine('ffmpeg_sw', '硬解 25s 未起播');
+    }, 25000);
+  }
+
+  private clearAc3Timer(): void {
+    if (this.ac3Timer >= 0) {
+      clearInterval(this.ac3Timer);
+      this.ac3Timer = -1;
+    }
+  }
+
+  /**
+   * AC3 不能在 prepared 选，也不能在缓冲低的时候切：热切会 flush AVPlayer。
+   * 等可播缓冲达到目标的 90% 再切，最多等 6s。
+   */
+  private scheduleAc3Select(pid: number): void {
+    if (this.pendingAc3Index < 0) return;
+    this.clearAc3Timer();
+    const idx = this.pendingAc3Index;
+    this.ac3WaitStart = Date.now();
+    const targetMs = Math.max(2000, this.bufferTargetSec() * 1000 * 0.9);
+    this.ac3Timer = setInterval(() => {
+      if (this.engineMode !== 'native_hw' || this.nativePlayerId !== pid ||
+          this.pendingAc3Index !== idx) {
+        this.clearAc3Timer();
+        return;
+      }
+      const ready = this.playerBufferedMs >= targetMs;
+      const timeout = Date.now() - this.ac3WaitStart > 6000;
+      if (!ready && !timeout) return;
+      this.clearAc3Timer();
+      this.pendingAc3Index = -1;
+      const rc = prismNative.selectPlayerTrack(pid, idx);
+      hilog.info(0x0001, 'PrismPlay',
+        'AC3 select idx=%{public}d rc=%{public}d buffered=%{public}d target=%{public}d',
+        idx, rc, this.playerBufferedMs, Math.round(targetMs));
+      if (rc === 0) {
+        this.selectedAudioTrack = idx;
+        this.routeReason = `硬解 + ${this.tracks.find(t => t.kind === 'audio' && t.index === idx)?.language || 'AC3'}`;
+        this.showBriefToast('已切到 AC3');
+      }
+    }, 400);
+  }
+
+  /**
+   * 系统硬解不支持的音频编码（DTS/TrueHD）会让 AVPlayer 停在 prepared 且不报 error。
+   * 优先在同语言里找系统能解的 AC3/EAC3/AAC 音轨并选中，保住 4K 硬解；没有才回落 FFmpeg。
+   * 返回 true 表示「必须回落软解」。
+   */
+  private nativeShouldFallbackForAudio(pid: number): boolean {
+    try {
+      const tracks = prismNative.getPlayerTracks(pid);
+      const audio = tracks.filter(t => t.trackType === 0);
+      if (audio.length === 0) return false;
+      const isBad = (mime: string): boolean => {
+        const m = (mime || '').toLowerCase();
+        return m.includes('dts') || m.includes('truehd') || m.includes('true-hd') ||
+          m.includes('eac3') || m.includes('dolby');
+      };
+      const isAc3 = (mime: string): boolean => {
+        const m = (mime || '').toLowerCase();
+        return m.includes('ac3') && !m.includes('eac3');
+      };
+      const first = audio[0];
+      if (!isBad(first.mimeType || '')) return false;
+
+      // 只用原生 AC3：同语言优先，其次任意 AC3。
+      const sameLangAc3 = audio.filter(t => isAc3(t.mimeType || '') && t.language === first.language);
+      const anyAc3 = audio.filter(t => isAc3(t.mimeType || ''));
+      const pick = sameLangAc3.length > 0 ? sameLangAc3[0] : (anyAc3.length > 0 ? anyAc3[0] : undefined);
+      if (pick) {
+        // 关键：prepared 阶段选 AC3 会把 AVPlayer 挂住。先无音轨起播，
+        // PLAYING 后再选 AC3，验证能否热切换。
+        for (const t of audio) {
+          try { prismNative.deselectPlayerTrack(pid, t.index); } catch (_e) { /* ignore */ }
+        }
+        this.pendingAc3Index = pick.index;
+        this.resumeAudioTrackIndex = -1;
+        this.selectedAudioTrack = -1;
+        hilog.info(0x0001, 'PrismPlay',
+          'defer AC3 select idx=%{public}d lang=%{public}s until playing',
+          pick.index, pick.language || 'und');
+        this.routeReason = `硬解 + 延迟 AC3 ${pick.language || ''}`;
+        return false;
+      }
+      hilog.info(0x0001, 'PrismPlay', 'native no AC3 track -> ffmpeg');
+      return true;
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  /**
+   * 音频-only IJK：不建 surface，不初始化视频管线，只解 DTS/AC3/TrueHD。
+   * 与 AVPlayer 视频位置做粗同步，漂移超过 700ms 才 seek，避免频繁抖动。
+   */
+  private startAudioCompanion(url: string, startMs: number): void {
+    if (!url || this.audioCompanion || this.audioCompanionStarting) return;
+    this.audioCompanionStarting = true;
+    try {
+      const id = `prism_audio_${Date.now()}`;
+      const audio = new IjkMediaPlayer(id);
+      this.audioCompanion = audio;
+      audio.setAudioId(`${id}_napi`);
+      audio.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, 'opensles', '0');
+      audio.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, 'start-on-prepared', '0');
+      audio.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, 'reconnect', '1');
+      audio.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, 'timeout', '10000000');
+      audio.setOnPreparedListener({
+        onPrepared: () => {
+          this.audioCompanionReady = true;
+          const target = Math.max(0, Math.round(startMs));
+          try { audio.seekTo(`${target}`); } catch (_e) { /* ignore */ }
+          const effective = this.muted ? 0 : this.volume;
+          try { audio.setVolume(`${effective}`, `${effective}`); } catch (_e) { /* ignore */ }
+          try { audio.start(); } catch (_e) { /* ignore */ }
+          if (this.playbackRate !== 1.0) {
+            try { audio.setSpeed(`${this.playbackRate}f`); } catch (_e) { /* ignore */ }
+          }
+          this.lastAudioSyncAt = Date.now();
+          hilog.info(0x0001, 'PrismAudio', 'companion audio prepared pos=%{public}d', target);
+        }
+      });
+      audio.setOnErrorListener({
+        onError: (what: number, extra: number) => {
+          hilog.error(0x0001, 'PrismAudio', 'companion audio error what=%{public}d extra=%{public}d',
+            what, extra);
+          this.audioCompanionReady = false;
+          this.showBriefToast('外部音轨失败，切换软解');
+          this.switchEngine('ffmpeg_sw', '外部音轨失败');
+        }
+      });
+      audio.setMessageListener();
+      audio.native_setup();
+      audio.setDataSource(url);
+      audio.prepareAsync();
+      this.audioCompanionStarting = false;
+    } catch (e) {
+      hilog.error(0x0001, 'PrismAudio', 'companion audio setup failed %{public}s',
+        this.sanitize(e instanceof Error ? e.message : String(e)));
+      this.audioCompanion = null;
+      this.audioCompanionReady = false;
+      this.audioCompanionStarting = false;
+    }
+  }
+
+  private releaseAudioCompanion(): void {
+    this.audioCompanionReady = false;
+    this.audioCompanionStarting = false;
+    const audio = this.audioCompanion;
+    this.audioCompanion = null;
+    if (!audio) return;
+    try {
+      audio.stop();
+      audio.release();
+    } catch (_e) {
+      // ignore
+    }
   }
 
   private async startIjkEngine(): Promise<void> {
     if (!this.mediaItem || !this.ijkContext) return;
     this.teardownPlayers();
+    this.resetBufferHealth();
     this.errorBanner = '';
     this.isBuffering = true;
     this.appliedStartSeek = false;
@@ -700,6 +971,7 @@ struct PlayerPage {
     const onComplete: OnCompletionListener = {
       onCompletion: () => {
         this.isPlaying = false;
+        this.isBuffering = false;
         this.persistProgressNow(true);
         this.onPlaybackCompleted();
       }
@@ -715,28 +987,52 @@ struct PlayerPage {
       }
     };
 
+    const onInfo: OnInfoListener = {
+      onInfo: (what: number, extra: number) => {
+        // IJK：701=缓冲开始，702=缓冲结束。没有这对回调时，软解引擎只在
+        // prepare 阶段有过提示，之后网速再慢也一直黑着不提示。
+        if (what === 701) {
+          this.isBuffering = true;
+        } else if (what === 702) {
+          this.isBuffering = false;
+        }
+      }
+    };
+
     ijk.setOnPreparedListener(onPrepared);
     ijk.setOnVideoSizeChangedListener(onVideoSize);
     ijk.setOnCompletionListener(onComplete);
     ijk.setOnErrorListener(onError);
+    ijk.setOnInfoListener(onInfo);
     ijk.setMessageListener();
     ijk.prepareAsync();
     this.ijkPlayer = ijk;
     this.startAVSession();
   }
 
-  private switchEngine(target: DecoderEngineMode): void {
+  private switchEngine(target: DecoderEngineMode, reason: string = ''): void {
     if (this.engineMode === target && ((target === 'native_hw' && this.nativePlayerId > 0) || (target === 'ffmpeg_sw' && this.ijkPlayer !== null))) {
       return;
     }
-    this.startPosMs = this.positionMs;
+    // 回落时还没产生播放位置（尤其 seek 前），保留原始续播点
+    this.startPosMs = this.positionMs > 2000 ? this.positionMs : this.startPosMs;
     this.engineMode = target;
+    if (reason) this.routeReason = reason;
+    hilog.info(0x0001, 'PrismRoute', 'engine=%{public}s reason=%{public}s src=%{public}s pos=%{public}d',
+      target, reason, this.sourceTag(), Math.round(this.positionMs));
     this.showBriefToast(target === 'native_hw' ? '已切换至系统硬件解码' : '已切换至 FFmpeg 软解引擎');
     if (target === 'native_hw') {
       this.startNativeEngine();
     } else {
       this.startIjkEngine();
     }
+  }
+
+  /** 起播/换引擎/跳转都重新计缓冲健康，否则填缓冲的头几秒会被误判成供片故障。 */
+  private resetBufferHealth(): void {
+    this.bufferEpochAt = Date.now();
+    this.supplyWarned = false;
+    this.supplyLowSince = 0;
   }
 
   private refreshNativeTracks(): void {
@@ -769,7 +1065,13 @@ struct PlayerPage {
   private applyResumeTrackSelection(): void {
     if (this.appliedResumeTracks || this.nativePlayerId <= 0) return;
     this.appliedResumeTracks = true;
-    if (this.resumeAudioTrackIndex >= 0) {
+    if (this.nativeVideoOnly) {
+      // 双管线：原生只留视频，绝不能再把音轨选回来
+      for (const t of this.tracks.filter(t => t.kind === 'audio')) {
+        try { prismNative.deselectPlayerTrack(this.nativePlayerId, t.index); } catch (_e) { /* ignore */ }
+      }
+      prismNative.setPlayerVolume(this.nativePlayerId, 0);
+    } else if (this.resumeAudioTrackIndex >= 0) {
       const found = this.tracks.filter(t => t.kind === 'audio' && t.index === this.resumeAudioTrackIndex);
       if (found.length > 0 && prismNative.selectPlayerTrack(this.nativePlayerId, this.resumeAudioTrackIndex) === 0) {
         this.selectedAudioTrack = this.resumeAudioTrackIndex;
@@ -854,9 +1156,15 @@ struct PlayerPage {
     if (this.engineMode === 'native_hw' && this.nativePlayerId > 0) {
       if (this.isPlaying) {
         prismNative.pausePlayer(this.nativePlayerId);
+        if (this.audioCompanionReady && this.audioCompanion) {
+          try { this.audioCompanion.pause(); } catch (_e) { /* ignore */ }
+        }
         this.isPlaying = false;
       } else {
         prismNative.playPlayer(this.nativePlayerId);
+        if (this.audioCompanionReady && this.audioCompanion) {
+          try { this.audioCompanion.start(); } catch (_e) { /* ignore */ }
+        }
         this.isPlaying = true;
       }
     } else if (this.engineMode === 'ffmpeg_sw' && this.ijkPlayer) {
@@ -880,9 +1188,27 @@ struct PlayerPage {
   private seekTo(targetMs: number): void {
     const clamped = Math.max(0, this.durationMs > 0 ? Math.min(this.durationMs, targetMs) : targetMs);
     this.positionMs = clamped;
+    this.playerBufferedMs = 0;
+    this.playerBufferedAtPos = clamped;
+    this.resetBufferHealth();
     hilog.info(0x0001, 'PrismSeek', 'seekTo %{public}d engine=%{public}s', Math.round(clamped), this.engineMode);
+    const inCache = this.bufferedEndMs > 0 && clamped >= this.bufferedStartMs - 500 &&
+      clamped <= this.bufferedEndMs + 500;
+    if (inCache) {
+      // 代理已有连续字节：别让 AVPlayer 的 flush 立刻弹“正在缓冲”，
+      // 仍给它 1.2s 完成关键帧定位；超时后走正常 buffering/卡顿兜底。
+      this.cachedSeekUntilMs = Date.now() + 1200;
+      this.isBuffering = false;
+    }
+    hilog.info(0x0001, 'PrismSeek', 'seek target=%{public}d cache=%{public}s start=%{public}d end=%{public}d',
+      Math.round(clamped), inCache ? 'hit' : 'miss', Math.round(this.bufferedStartMs), Math.round(this.bufferedEndMs));
     if (this.engineMode === 'native_hw' && this.nativePlayerId > 0) {
-      prismNative.seekPlayer(this.nativePlayerId, Math.round(clamped), 2);
+      // PREVIOUS_SYNC 比 CLOSEST 少解一段 GOP，缓存内跳转更快
+      prismNative.seekPlayer(this.nativePlayerId, Math.round(clamped), 1);
+      if (this.audioCompanionReady && this.audioCompanion) {
+        try { this.audioCompanion.seekTo(`${Math.round(clamped)}`); } catch (_e) { /* ignore */ }
+        this.lastAudioSyncAt = Date.now();
+      }
     } else if (this.engineMode === 'ffmpeg_sw' && this.ijkPlayer) {
       this.ijkPlayer.seekTo(`${Math.round(clamped)}`);
     }
@@ -902,6 +1228,9 @@ struct PlayerPage {
     this.playbackRate = clamped;
     if (this.engineMode === 'native_hw' && this.nativePlayerId > 0) {
       prismNative.setPlayerRate(this.nativePlayerId, clamped);
+      if (this.audioCompanionReady && this.audioCompanion) {
+        try { this.audioCompanion.setSpeed(`${clamped}f`); } catch (_e) { /* ignore */ }
+      }
     } else if (this.engineMode === 'ffmpeg_sw' && this.ijkPlayer) {
       this.ijkPlayer.setSpeed(`${clamped}f`);
       hilog.info(0x0001, 'PrismRate', 'ijk speed requested=%{public}s actual=%{public}s', `${clamped}`, `${this.ijkPlayer.getSpeed()}`);
@@ -914,7 +1243,11 @@ struct PlayerPage {
     this.volume = clamped;
     const effective = this.muted ? 0 : clamped;
     if (this.engineMode === 'native_hw' && this.nativePlayerId > 0) {
+      // 双管线时原生只出画面，音量必须保持 0
       prismNative.setPlayerVolume(this.nativePlayerId, effective);
+      if (this.audioCompanionReady && this.audioCompanion) {
+        try { this.audioCompanion.setVolume(`${effective}`, `${effective}`); } catch (_e) { /* ignore */ }
+      }
     } else if (this.engineMode === 'ffmpeg_sw' && this.ijkPlayer) {
       this.ijkPlayer.setVolume(`${effective}`, `${effective}`);
     }
@@ -929,8 +1262,20 @@ struct PlayerPage {
         const dur = this.ijkPlayer.getDuration();
         if (dur > 0) this.durationMs = dur;
       }
+      if (this.engineMode === 'native_hw' && this.audioCompanionReady && this.audioCompanion &&
+          this.isPlaying && !this.isSeekingSlider && !this.isBuffering && !this.stallBuffering) {
+        const now = Date.now();
+        if (now - this.lastAudioSyncAt > 1500) {
+          this.lastAudioSyncAt = now;
+          const ap = this.audioCompanion.getCurrentPosition();
+          if (ap >= 0 && Math.abs(ap - this.positionMs) > 700) {
+            try { this.audioCompanion.seekTo(`${Math.round(this.positionMs)}`); } catch (_e) { /* ignore */ }
+          }
+        }
+      }
 
       this.tickSkip(this.positionMs);
+      this.trackPlaybackStall();
       this.activeCues = this.subtitle.buildActiveCues(this.positionMs, this.isPlaying);
 
       if (this.activeStreamId) {
@@ -941,7 +1286,36 @@ struct PlayerPage {
           this.proxyHitRate = `${pct}% (${st.cacheHits}/${totalReq})`;
           this.proxyBytesText = Formatters.formatBytes(st.bytesServed);
           this.proxyResolvedUrl = st.resolvedUrl;
-          this.updateNetworkScore(st.bytesServed, st.totalSize);
+          this.bufferedAheadBytes = st.bufferedAheadBytes;
+          if (this.engineMode === 'native_hw' && this.playerBufferedMs > 0) {
+            // 以 AVPlayer 的可播缓存为准：它才是用户真正还能连续看多久
+            const elapsed = Math.max(0, this.positionMs - this.playerBufferedAtPos);
+            const remain = Math.max(0, this.playerBufferedMs - elapsed);
+            this.bufferedStartMs = this.positionMs;
+            this.bufferedEndMs = Math.min(this.durationMs, this.positionMs + remain);
+          } else if (st.totalSize > 0 && this.durationMs > 0) {
+            this.bufferedStartMs = Math.max(0, Math.min(this.durationMs,
+              (st.bufferedStartBytes / st.totalSize) * this.durationMs));
+            this.bufferedEndMs = Math.max(0, Math.min(this.durationMs,
+              (st.bufferedEndBytes / st.totalSize) * this.durationMs));
+            if (this.bufferedEndMs < this.bufferedStartMs) this.bufferedEndMs = this.bufferedStartMs;
+          } else {
+            this.bufferedStartMs = 0;
+            this.bufferedEndMs = 0;
+          }
+          this.updateContentBitrate(st.totalSize);
+          this.updatePrefetchRate(st.upstreamBytes);
+          this.updateBufferHealth();
+          if (this.showStatsOsd && st.totalSize > 0 && this.durationMs > 0) {
+            const fromByte = Math.floor((this.positionMs / this.durationMs) * st.totalSize);
+            const startBlock = Math.max(0, Math.floor(fromByte / 1048576));
+            this.cacheBitmap = prismNative.getProxyCacheBitmap(this.activeStreamId, startBlock, 48);
+          } else {
+            this.cacheBitmap = '';
+          }
+          this.updateBufferState();
+          this.ramCacheBytes = st.cachedBytes;
+          this.diskCacheBytes = st.diskCacheBytes;
         } catch (_e) {
           // Ignore
         }
@@ -957,57 +1331,189 @@ struct PlayerPage {
   }
 
   /**
-   * 网络评分 = 实测下行 / 内容平均码率。
-   *
-   * 采样口径：代理累计 bytesServed 的 1 秒增量，做 0.6/0.4 指数平滑。
-   * 播放器被喂饱时该值≈码率（1.0 上下），被饿住时才会掉到 1 以下，
-   * 因此 <1 持续 3 秒即判定为「供不上实时播放」，给用户一次性提示。
+   * 兜底缓冲提示：IJK 软解、SMB/Plex 慢源未必上报 buffering 事件，
+   * 但画面卡住时播放位置一定不动。播放中连续 3 秒不推进就亮提示，
+   * 位置一恢复立即收起，避免「卡住但没有任何反馈」。
    */
-  private updateNetworkScore(bytes: number, totalSize: number): void {
+  private trackPlaybackStall(): void {
     const now = Date.now();
-    if (this.sampleAtMs === 0 || bytes < this.sampleBytes) {
-      this.sampleBytes = bytes;
-      this.sampleAtMs = now;
-      this.netSamples = [[now, bytes]];
+    if (!this.isPlaying) {
+      if (this.stallBuffering) {
+        this.stallBuffering = false;
+        this.isBuffering = false;
+      }
+      this.lastPlayPosMs = this.positionMs;
+      this.lastPlayPosAt = now;
       return;
     }
-    const dt = now - this.sampleAtMs;
-    if (dt < 1000) return;
-    this.sampleBytes = bytes;
-    this.sampleAtMs = now;
-
-    // 滚动保留 30 秒。缓冲满时播放器会暂停读取，瞬时吞吐会掉到码率以下，
-    // 但那并不代表网络差；只有在整段时间内平均供给跟不上，才是真的供不上。
-    this.netSamples.push([now, bytes]);
-    const cutoff = now - 30000;
-    while (this.netSamples.length > 2 && this.netSamples[0][0] < cutoff) {
-      this.netSamples.shift();
+    if (this.isSeekingSlider) {
+      this.lastPlayPosMs = this.positionMs;
+      this.lastPlayPosAt = now;
+      return;
     }
-
-    const first = this.netSamples[0];
-    const span = now - first[0];
-    if (span < 5000) return;
-    const mbps = ((bytes - first[1]) * 8) / span / 1000;
-
-    this.netMbps = this.netMbps === 0 ? mbps : this.netMbps * 0.5 + mbps * 0.5;
-
-    if (totalSize > 0 && this.durationMs > 0) {
-      this.contentMbps = (totalSize * 8) / (this.durationMs / 1000) / 1000000;
-    }
-    if (this.contentMbps <= 0) return;
-
-    this.netScore = this.netMbps / this.contentMbps;
-    if (this.isPlaying && this.netScore < 0.95) {
-      this.lowScoreStreak++;
-      if (this.lowScoreStreak >= 3 && !this.netWarningShown) {
-        this.netWarningShown = true;
-        this.showBriefToast(
-          `网络 ${this.netMbps.toFixed(1)} Mbps，此片需 ${this.contentMbps.toFixed(1)} Mbps`
-        );
+    if (this.positionMs !== this.lastPlayPosMs) {
+      this.lastPlayPosMs = this.positionMs;
+      this.lastPlayPosAt = now;
+      if (this.stallBuffering) {
+        this.stallBuffering = false;
+        this.isBuffering = false;
       }
-    } else {
-      this.lowScoreStreak = 0;
+      return;
     }
+    if (this.lastPlayPosAt === 0) {
+      this.lastPlayPosAt = now;
+      return;
+    }
+    if (now - this.lastPlayPosAt >= 3000) {
+      this.stallBuffering = true;
+      this.isBuffering = true;
+    }
+  }
+
+  /** 上游预取速度：1 秒窗口增量，单独展示，避免和播放消费速度混淆。 */
+  private updatePrefetchRate(bytes: number): void {
+    const now = Date.now();
+    if (this.prefetchSampleAt === 0 || bytes < this.prefetchSampleBytes) {
+      this.prefetchSampleBytes = bytes;
+      this.prefetchSampleAt = now;
+      return;
+    }
+    const dt = now - this.prefetchSampleAt;
+    if (dt < 1000) return;
+    const mbps = ((bytes - this.prefetchSampleBytes) * 8) / dt / 1000;
+    this.prefetchMbps = this.prefetchMbps === 0 ? mbps : this.prefetchMbps * 0.5 + mbps * 0.5;
+    this.prefetchSampleBytes = bytes;
+    this.prefetchSampleAt = now;
+  }
+
+  private playedPct(): number {
+    if (this.durationMs <= 0) return 0;
+    return Math.max(0, Math.min(100, (this.positionMs / this.durationMs) * 100));
+  }
+
+  private bufferStartPct(): number {
+    if (this.durationMs <= 0) return 0;
+    return Math.max(0, Math.min(100, (this.bufferedStartMs / this.durationMs) * 100));
+  }
+
+  private bufferedPct(): number {
+    if (this.durationMs <= 0) return 0;
+    return Math.max(0, Math.min(100, (this.bufferedEndMs / this.durationMs) * 100));
+  }
+
+  private bufferedWidthPct(): number {
+    return Math.max(0, this.bufferedPct() - this.bufferStartPct());
+  }
+
+  private bufferedSeconds(): number {
+    return Math.max(0, (this.bufferedEndMs - this.positionMs) / 1000);
+  }
+
+  /** 内容平均码率：由文件大小与时长推算，VBR 片源只能当参考位速率。 */
+  private updateContentBitrate(totalSize: number): void {
+    this.contentMbps = (totalSize > 0 && this.durationMs > 0)
+      ? (totalSize * 8) / (this.durationMs / 1000) / 1000000
+      : 0;
+  }
+
+  /**
+   * 卡顿判据（两级缓存版）：能不能连续播，取决于读点前方连续缓存还剩多少秒，
+   * 而不是瞬时网速有没有低于码率 —— 64MB 内存 + 1GB 磁盘就是为了把短时掉速吸收掉。
+   *
+   * 「上游」是代理从远端实际拉到的字节（含预取），缓存充足时它归零是正常的；
+   * 只有「缓冲快见底 且 上游补得比码率慢」持续 3 秒才提醒一次，
+   * 缓冲重新攒到 30 秒以上后允许下一次提醒。
+   */
+  private updateBufferHealth(): void {
+    const rate = this.playbackRate > 0 ? this.playbackRate : 1;
+    const aheadSec = this.bufferedSeconds() / rate;
+    this.bufferAheadSec = aheadSec;
+
+    const needMbps = this.contentMbps * rate;
+    const now = Date.now();
+    // 起播/跳转后的头 8 秒还在填缓冲，此时的低缓冲不是故障；
+    // 已经缓存到片尾时也没有「上游跟不上」可言，只剩几秒是正常的。
+    const settled = this.isPlaying && this.positionMs > 1000 && needMbps > 0 &&
+      this.bufferEpochAt > 0 && now - this.bufferEpochAt > 8000 && !this.bufferAtEof();
+    const starving = settled && aheadSec < 3 && this.prefetchMbps < needMbps;
+    if (!starving) {
+      this.supplyLowSince = 0;
+      if (aheadSec > this.bufferTargetSec()) this.supplyWarned = false;
+      return;
+    }
+    if (this.supplyLowSince === 0) this.supplyLowSince = now;
+    if (this.supplyWarned || now - this.supplyLowSince < 3000) return;
+    this.supplyWarned = true;
+    hilog.warn(0x0001, 'PrismNet', 'buffer low ahead=%{public}ds upstream=%{public}s need=%{public}s',
+      Math.round(aheadSec), this.prefetchMbps.toFixed(1), needMbps.toFixed(1));
+    this.showBriefToast(`网络供片不足，缓冲剩 ${Math.max(1, Math.round(aheadSec))}s`);
+  }
+
+  /** 连续缓存已经铺到片尾：剩下的秒数少是影片快放完了，不是供片故障。 */
+  private bufferAtEof(): boolean {
+    return this.durationMs > 0 && this.bufferedEndMs >= this.durationMs - 2000;
+  }
+
+  /** OSD 用：有硬解器名就带出来，没有时只显示编码，避免「video/hevc（video/hevc）」。 */
+  private codecText(): string {
+    if (!this.activeCodecMime) return '';
+    const name = CodecCapability.decoderName(this.activeCodecMime);
+    return name ? `解码器：${name}（${this.activeCodecMime}）` : `编码：${this.activeCodecMime}`;
+  }
+
+  /** OSD 用：缓冲秒数，快见底时保留一位小数，长缓冲取整。 */
+  private bufferAheadText(): string {
+    return this.bufferAheadSec >= 100
+      ? `${Math.round(this.bufferAheadSec)}s`
+      : `${this.bufferAheadSec.toFixed(1)}s`;
+  }
+
+  /** 状态只在 tick 算一次，带 1.2s 迟滞，避免队列自然涨落导致红/黄闪烁。 */
+  private updateBufferState(): void {
+    if (this.cacheBitmap.length > 0 && this.cacheBitmap.charAt(0) === '0') {
+      this.bufferState = '当前块缺';
+      this.bufferLowSince = 0;
+      return;
+    }
+    if (this.engineMode === 'native_hw' && this.playerBufferedMs <= 0) {
+      this.bufferState = '未就绪';
+      this.bufferLowSince = 0;
+      return;
+    }
+    if (!this.isPlaying) {
+      this.bufferState = '暂停';
+      this.bufferLowSince = 0;
+      return;
+    }
+    if (this.isBuffering) {
+      this.bufferState = '缓冲中';
+      return;
+    }
+    if (this.bufferAheadSec < 2) {
+      if (this.bufferLowSince === 0) this.bufferLowSince = Date.now();
+      this.bufferState = Date.now() - this.bufferLowSince >= 1200 ? '紧张' : '偏紧';
+      return;
+    }
+    this.bufferLowSince = 0;
+    this.bufferState = this.bufferAheadSec < this.bufferTargetSec() * 0.9 ? '偏紧' : '稳定';
+  }
+
+  /**
+   * AVPlayer 内部队列约 40MB；换算成秒时高码率只有 4~6s，低码率才有几十秒。
+   * 固定目标 8s 会让 4K 永远显示黄，按码率折算更准确。
+   */
+  private bufferTargetSec(): number {
+    if (this.contentMbps <= 0) return 8;
+    return Math.max(4, Math.min(30, (40 * 8) / this.contentMbps));
+  }
+
+  /** OSD 用：缓冲余量本身就是健康度，达到播放器队列目标算充裕，低于 3s 快卡。 */
+  private bufferHealthColor(): string {
+    if (this.bufferState === '紧张' || this.bufferState === '当前块缺' ||
+        this.bufferState === '未就绪') return '#EF4444';
+    if (this.bufferState === '偏紧' || this.bufferState === '缓冲中') return '#F59E0B';
+    if (this.bufferState === '暂停') return '#94A3B8';
+    return '#10B981';
   }
 
   // ------------------------------------------------------------ 系统级能力
@@ -1583,14 +2089,6 @@ struct PlayerPage {
             this.skipRow('outro')
           }.width('100%').alignItems(HorizontalAlign.Start)
 
-          Column({ space: 8 }) {
-            Text('解码内核').fontSize(13).fontWeight(FontWeight.Medium).fontColor('#9CA3AF')
-            Row({ space: 6 }) {
-              this.drawerChip('硬解', this.engineMode === 'native_hw', () => this.switchEngine('native_hw'))
-              this.drawerChip('FFmpeg', this.engineMode === 'ffmpeg_sw', () => this.switchEngine('ffmpeg_sw'))
-            }.width('100%')
-          }.width('100%').alignItems(HorizontalAlign.Start)
-
           if (this.hasAudioChoices()) {
             Column({ space: 8 }) {
               Text('音轨选择').fontSize(13).fontWeight(FontWeight.Medium).fontColor('#9CA3AF')
@@ -1944,7 +2442,7 @@ struct PlayerPage {
               .borderRadius(10)
               .onClick(() => {
                 if (this.engineMode === 'native_hw') {
-                  this.switchEngine('ffmpeg_sw');
+                  this.switchEngine('ffmpeg_sw', '手动切换兼容模式');
                 } else {
                   this.startIjkEngine();
                 }
@@ -2030,32 +2528,43 @@ struct PlayerPage {
       // Technical Stats OSD (Press 'I' on PC or toggle in Settings drawer)
       if (this.showStatsOsd) {
         Column({ space: 4 }) {
-          Text(`内核引擎：${this.engineMode === 'native_hw' ? 'OH_AVPlayer 硬件解码' : 'FFmpeg 软解 (@ohos/ijkplayer)'}`)
-            .fontSize(11).fontColor('#94A3B8')
-          if (this.decodeRouteReason) {
-            Text(`路由决策：${this.decodeRouteReason}`)
-              .fontSize(10).fontColor('#D97706').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text() {
+            Span(`引擎：${this.engineMode === 'native_hw' ? 'OH_AVPlayer 硬件解码' : 'FFmpeg 软解 (@ohos/ijkplayer)'}`)
+              .fontColor('#94A3B8')
+            if (this.routeReason) {
+              Span(` · ${this.routeReason}`).fontColor('#D97706')
+            }
           }
+          .fontSize(11).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           if (this.activeCodecMime) {
-            Text(`解码器：${CodecCapability.decoderName(this.activeCodecMime) || this.activeCodecMime}（${this.activeCodecMime}）`)
+            Text(this.codecText())
               .fontSize(10).fontColor('#94A3B8').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           }
           Text(`分辨率：${this.videoWidth} × ${this.videoHeight} · 倍速：${this.playbackRate}x`)
             .fontSize(11).fontColor(Color.White)
-          Text(`C++ Range Proxy：127.0.0.1:${this.store.proxyPort} · 已吞吐 ${this.proxyBytesText}`)
-            .fontSize(11).fontColor(Color.White)
-          Text(`块缓存命中率：${this.proxyHitRate}`)
-            .fontSize(11).fontColor('#10B981')
-          if (this.proxyResolvedUrl) {
-            Text(`直链：${this.proxyResolvedUrl}`)
-              .fontSize(10).fontColor('#6B7280').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          }
           if (this.contentMbps > 0) {
-            Text(`网络 ${this.netMbps.toFixed(1)} Mbps ／ 码率 ${this.contentMbps.toFixed(1)} Mbps ／ 评分 ${(this.netScore * 100).toFixed(0)}%`)
+            // 用户只需要两个可行动量：缓冲还能撑几秒；上游是否低于码率。
+            Text(`${this.bufferState} · 可播 ${this.bufferAheadText()}/${this.bufferTargetSec().toFixed(0)}s · 上游/码率 ${this.prefetchMbps.toFixed(1)}/${this.contentMbps.toFixed(1)} Mbps`)
               .fontSize(11)
-              .fontColor(this.netScore >= 1.5 ? '#10B981' : (this.netScore >= 0.95 ? '#F59E0B' : '#EF4444'))
+              .fontColor(this.bufferHealthColor())
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          if (this.cacheBitmap.length > 0) {
+            Row({ space: 1 }) {
+              ForEach(this.cacheBitmap.split(''), (ch: string, idx: number) => {
+                Row()
+                  .width(4)
+                  .height(8)
+                  .backgroundColor(ch === '1' ? (idx === 0 ? '#3B82F6' : '#10B981') : '#EF4444')
+              }, (ch: string, idx: number) => `${idx}:${ch}`)
+            }
+            .width('100%')
+            .margin({ top: 2 })
+            Text('代理缓存 48×1MB（蓝=当前已缓存，绿=有，红=缺）')
+              .fontSize(9)
+              .fontColor('#94A3B8')
+              .maxLines(1)
           }
         }
         .width(340)
@@ -2164,10 +2673,6 @@ struct PlayerPage {
                   action: () => { this.shareCurrentItem(); }
                 },
                 {
-                  value: this.engineMode === 'native_hw' ? '切换至 FFmpeg 兼容解码' : '切换至系统硬解内核',
-                  action: () => { this.switchEngine(this.engineMode === 'native_hw' ? 'ffmpeg_sw' : 'native_hw'); }
-                },
-                {
                   value: this.showStatsOsd ? '隐藏技术参数面板' : '显示技术参数面板',
                   action: () => { this.showStatsOsd = !this.showStatsOsd; }
                 },
@@ -2243,35 +2748,74 @@ struct PlayerPage {
                   .fontSize(12)
                   .fontColor(Color.White)
                   .width(54)
+                  .height(24)
+                  .lineHeight(24)
 
-                Slider({
-                  value: this.positionMs,
-                  min: 0,
-                  max: this.durationMs > 0 ? this.durationMs : 1000,
-                  step: 500
-                })
-                  .layoutWeight(1)
-                  .selectedColor('#3B82F6')
-                  .trackColor('#4DFFFFFF')
-                  .blockColor(Color.White)
-                  .onChange((val: number, mode: SliderChangeMode) => {
-                    if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
-                      this.isSeekingSlider = true;
-                      this.positionMs = val;
-                      this.wakeControls();
-                    } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
-                      this.isSeekingSlider = false;
-                      this.seekTo(val);
-                    }
+                Stack({ alignContent: Alignment.Start }) {
+                  // 三层进度：灰底 / 已缓存（白）/ 已播放（蓝），Slider 只负责拖动
+                  Row().width('100%').height(6).borderRadius(3).backgroundColor('#33FFFFFF').margin({ top: 9 })
+                  Row() {
+                    Row().width(`${this.bufferStartPct()}%`).height(6)
+                    Row().width(`${this.bufferedWidthPct()}%`).height(6).borderRadius(3).backgroundColor('#B3FFFFFF')
+                    Blank()
+                  }
+                  .width('100%')
+                  .height(6)
+                  .margin({ top: 9 })
+                  Row().width(`${this.playedPct()}%`).height(6).borderRadius(3).backgroundColor('#3B82F6').margin({ top: 9 })
+                  // 纯蓝小圆球播放头：放在整高 24 的 Row 里垂直居中，
+                  // 用百分比占位定位，避免绝对 y 与 Slider 轨道中心不一致。
+                  Row() {
+                    Row().width(`${this.playedPct()}%`).height(1)
+                    Row()
+                      .width(12)
+                      .height(12)
+                      .borderRadius(6)
+                      .backgroundColor('#3B82F6')
+                      .translate({ x: -6, y: 4.4 })
+                    Blank()
+                  }
+                  .width('100%')
+                  .height(24)
+                  .alignItems(VerticalAlign.Center)
+                  Slider({
+                    value: this.positionMs,
+                    min: 0,
+                    max: this.durationMs > 0 ? this.durationMs : 1000,
+                    step: 500
                   })
+                    .width('100%')
+                    .height(24)
+                    .trackThickness(6)
+                    .blockSize({ width: 12, height: 12 })
+                    .selectedColor(Color.Transparent)
+                    .trackColor(Color.Transparent)
+                    .blockColor(Color.Transparent)
+                    .onChange((val: number, mode: SliderChangeMode) => {
+                      if (mode === SliderChangeMode.Begin || mode === SliderChangeMode.Moving) {
+                        this.isSeekingSlider = true;
+                        this.positionMs = val;
+                        this.wakeControls();
+                      } else if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                        this.isSeekingSlider = false;
+                        this.seekTo(val);
+                      }
+                    })
+                }
+                .layoutWeight(1)
+                .height(24)
+                .translate({ y: -2 })
 
                 Text(Formatters.formatDuration(this.durationMs))
                   .fontSize(12)
                   .fontColor('#9CA3AF')
                   .width(54)
+                  .height(24)
+                  .lineHeight(24)
                   .textAlign(TextAlign.End)
               }
               .width('100%')
+              .alignItems(VerticalAlign.Center)
 
               Row({ space: 10 }) {
                 Button({ type: ButtonType.Circle }) {

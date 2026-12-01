@@ -106,8 +106,8 @@ struct LocalVideosPage {
 
   private emptyHint(): string {
     if (this.activeFolder !== null) return '换个文件夹，或把类型切回「全部」';
-    if (!this.store.getLocalSource()?.rootPath) return '在片源管理里添加本机文件夹后扫描';
-    if (this.localVideos().length === 0) return '点「重新扫描」把本机文件夹加入影库';
+    if (!this.store.getLocalSource()?.rootPath) return '手机拍摄的视频在系统相册，点右上角「从相册导入」';
+    if (this.localVideos().length === 0) return '点「重新扫描」扫描文件夹，或点右上角「从相册导入」选相机视频';
     return '换个类型筛选试试';
   }
 
@@ -352,6 +352,9 @@ struct LocalVideosPage {
       NavHeaderBar({
         title: this.activeFolder !== null ? this.folderLabel(this.activeFolder) : '本机视频',
         subtitle: this.subtitle(),
+        // 相机视频在系统相册里，普通应用无法整库扫描，只能通过系统选择器导入
+        rightLabel: this.activeFolder === null ? '从相册导入' : '',
+        onRightAction: () => { this.store.importFromGallery(); },
         onBack: () => {
           if (this.activeFolder !== null) {
             this.backToFolders();

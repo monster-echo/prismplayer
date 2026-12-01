@@ -74,6 +74,15 @@ export interface ProxyStreamStats {
   cacheMisses: number;
   cachedBytes: number;
   totalSize: number;
+  lastReadPos: number;
+  /** 当前播放读点前方连续可播的缓存字节数（进度条缓冲段用） */
+  bufferedAheadBytes: number;
+  bufferedStartBytes: number;
+  bufferedEndBytes: number;
+  /** 上游实际拉取字节（含预取），与 bytesServed 的播放消费分开统计 */
+  upstreamBytes: number;
+  diskBytes: number;
+  diskCacheBytes: number;
   resolvedUrl: string;
 }
 
@@ -89,11 +98,13 @@ export interface LocalMediaMeta {
   album: string;
 }
 
-export const startStreamProxy: (cacheBudgetMb: number) => number;
+export const startStreamProxy: (cacheBudgetMb: number, diskDir?: string, diskBudgetMb?: number) => number;
 export const stopStreamProxy: () => void;
+export const clearProxyDiskCache: () => void;
 export const registerProxyStream: (streamId: string, config: ProxyStreamConfig) => string;
 export const unregisterProxyStream: (streamId: string) => void;
-export const getProxyStats: (streamId: string) => ProxyStreamStats;
+export const getProxyStats: (streamId: string, fromByte?: number) => ProxyStreamStats;
+export const getProxyCacheBitmap: (streamId: string, startBlock: number, count: number) => string;
 
 export const setHttpsFetchHandler: (
   handler: (reqId: number, url: string, authHeader: string, rangeStart: number, rangeEnd: number, allowInsecure: boolean) => void

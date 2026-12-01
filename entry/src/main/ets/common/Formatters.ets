@@ -131,22 +131,42 @@ export class Formatters {
 
 
   /**
-   * 同目录 sidecar 字幕匹配：视频基底名完全相等，或字幕基底名以「视频名. / _ / 空格」开头；
-   * 另做去空格宽松对比（「第 1 集」vs「第1集」）。返回一个或多个关联字幕轨道。
+   * 同目录 sidecar 字幕匹配。
+   *
+   * 旧规则只认「字幕名以完整视频名开头」，真实的字幕文件常常叫
+   * `Friends.S01E01.chs.srt` 或 `老友记.S01E01.ass`，跟 x265/PSA 这类长片名对不上，
+   * 结果本地字幕永远挂不上去，只能去在线搜一个版本不对的。这里补上 SxxEyy / 第N集
+   * 的集号匹配；同集命中时优先中文字幕，再按完整片名命中排前。
    */
+  private static episodeKey(name: string): string {
+    const lower = (name || '').toLowerCase();
+    let m = lower.match(/s(\d{1,2})[\s._-]*e(\d{1,3})/);
+    if (m) return `s${parseInt(m[1], 10)}e${parseInt(m[2], 10)}`;
+    m = lower.match(/(\d{1,2})x(\d{1,3})/);
+    if (m) return `s${parseInt(m[1], 10)}e${parseInt(m[2], 10)}`;
+    m = lower.match(/(?:第\s*)?(\d{1,3})\s*集/);
+    if (m) return `e${parseInt(m[1], 10)}`;
+    m = lower.match(/\bep?(\d{1,3})\b/);
+    if (m) return `e${parseInt(m[1], 10)}`;
+    return '';
+  }
+
   static matchSidecarSubtitles(entries: RemoteFileEntry[], videoName: string): SubtitleTrackOption[] {
     const baseLower = Formatters.stripExtension(videoName).toLowerCase();
     const normBase = baseLower.replace(/\s+/g, '');
+    const videoEpisode = Formatters.episodeKey(videoName);
     const matched: SubtitleTrackOption[] = [];
+    const score: number[] = [];
     for (let sIdx = 0; sIdx < entries.length; sIdx++) {
       const se = entries[sIdx];
       if (!se.isSubtitle) continue;
       const subBase = Formatters.stripExtension(se.name).toLowerCase();
       const subNorm = subBase.replace(/\s+/g, '');
-      const hit = subBase === baseLower
+      const exact = subBase === baseLower
         || subBase.startsWith(baseLower + '.') || subBase.startsWith(baseLower + '_') || subBase.startsWith(baseLower + ' ')
         || (normBase.length > 0 && (subNorm === normBase || subNorm.startsWith(normBase + '.')));
-      if (!hit) continue;
+      const sameEpisode = !!videoEpisode && Formatters.episodeKey(se.name) === videoEpisode;
+      if (!exact && !sameEpisode) continue;
       const detected = Formatters.detectSubtitleLanguage(se.name, matched.length);
       matched.push({
         lang: detected.lang,
@@ -154,8 +174,17 @@ export class Formatters {
         url: se.fullUrl,
         format: se.name.substring(se.name.lastIndexOf('.') + 1).toLowerCase()
       });
+      const langRank = detected.lang === 'zh-en' ? 0 : (detected.lang === 'zh' ? 1 : (detected.lang === 'en' ? 2 : 3));
+      // 语言优先于片名精确度：中文「集号命中」也要排到英文「完整片名命中」前面
+      score.push(langRank * 10 + (exact ? 0 : 1));
     }
-    return matched;
+    // 先按「中文 > 英文 > 未知」重排；同语言内，完整片名命中排在集号命中前。
+    const order: number[] = [];
+    for (let i = 0; i < matched.length; i++) order.push(i);
+    order.sort((a: number, b: number) => score[a] - score[b]);
+    const sorted: SubtitleTrackOption[] = [];
+    for (let i = 0; i < order.length; i++) sorted.push(matched[order[i]]);
+    return sorted;
   }
 
   static isSubtitleFile(fileName: string): boolean {

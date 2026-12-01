@@ -264,7 +264,6 @@ struct Index {
     } else {
       SettingsView({
         breakpoint: this.store.currentBreakpoint,
-        onOpenDecoderPrefs: () => this.pushRoute('pages/DecoderPrefsPage'),
         onOpenCachePrefs: () => this.pushRoute('pages/CachePrefsPage'),
         onOpenSubtitlePrefs: () => this.pushRoute('pages/SubtitlePrefsPage'),
         onOpenShortcuts: () => this.pushRoute('pages/ShortcutsPage'),

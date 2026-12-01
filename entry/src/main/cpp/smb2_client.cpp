@@ -738,9 +738,10 @@ bool Smb2Session::DoNegotiate(std::string& errOut) {
     if (respBody.size() >= 40) {
         uint32_t serverMaxRead = GetU32(respBody.data() + 32);
         if (serverMaxRead >= 65536) {
-            // 每次 READ 的固定开销远大于传输本身（实测 512KB/读 ≈300ms），
-            // 上限从 512KB 提到 1MB：信用计费 16，仍在请求的 32 之内。
-            maxReadSize_ = std::min<uint32_t>(serverMaxRead, 1048576U);
+            // 每次 READ 的固定开销远大于传输本身（实测 1MB/读 300~600ms）。
+            // 2MB 的 CreditCharge=32，正好等于每请求申请的 32 credits；
+            // 再大（4MB=64）会超过当前 credits，QNAP/Win 可能直接拒绝。
+            maxReadSize_ = std::min<uint32_t>(serverMaxRead, 2U * 1024U * 1024U);
         }
     }
     return true;
