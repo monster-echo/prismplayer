@@ -1,6 +1,5 @@
-Version 1.0.9
-- Improved 4K HEVC hardware decode with deferred DTS/AC3 selection; no more 25s false fallback to FFmpeg
-- Disk cache raised to 2GB with a 1.35GB prefetch window, sliding top-up and gap repair
-- New OSD for playable buffer, health state and a 48×1MB cache bitmap
-- Remember user-selected external subtitles across restarts and resume
-- Bitrate-aware buffer target reduces false red warnings on high-bitrate 4K
+Version 1.0.10
+- Fixed playable buffer occasionally showing 0 on low-bitrate titles
+- Fall back to the proxy cache when the AVPlayer buffer snapshot expires
+- OSD now distinguishes playable buffer from proxy cache
+- Low-bitrate buffer target capped at 20s
