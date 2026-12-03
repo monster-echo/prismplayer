@@ -142,7 +142,7 @@ export struct SourcesView {
         })
         .width('100%')
 
-        Refresh({ refreshing: this.refreshing }) {
+        Refresh({ refreshing: this.refreshing!! }) {
         Scroll() {
           Column({ space: 18 }) {
         if (this.store.scanStatusText) {

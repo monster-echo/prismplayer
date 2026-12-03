@@ -74,6 +74,17 @@ export class AppStore {
   private context: common.UIAbilityContext | null = null;
   private proxyStarted: boolean = false;
   private posterBackfillRunning: boolean = false;
+  private vaultMigrated: boolean = false;
+  private cachedSeriesGroups: SeriesGroup[] = [];
+  private cachedSeriesMediaRef: MediaItem[] | null = null;
+  private cachedSeriesHiddenRef: HiddenFolderRule[] | null = null;
+  private cachedSeriesVaultRef: VaultEntry[] | null = null;
+  private cachedSeriesUnlocked: boolean = false;
+  private cachedMusicAlbums: MusicAlbum[] = [];
+  private cachedMusicMediaRef: MediaItem[] | null = null;
+  private cachedMusicHiddenRef: HiddenFolderRule[] | null = null;
+  private cachedMusicVaultRef: VaultEntry[] | null = null;
+  private cachedMusicUnlocked: boolean = false;
   /** 单次扫描可做的本机元数据探测次数：每次都要开 fd，几千首音乐全探测会拖慢扫描。 */
   private localProbeBudget: number = 0;
 
@@ -307,8 +318,11 @@ export class AppStore {
     this.watchHistory = await this.db.listWatchHistory();
     this.hiddenFolders = await this.db.listHiddenFolders();
     this.vaultEntries = await this.db.listVaultEntries();
-    await this.migrateFolderRulesToVault();
-    await this.refreshCardSnapshot();
+    if (!this.vaultMigrated) {
+      this.vaultMigrated = true;
+      await this.migrateFolderRulesToVault();
+    }
+    this.refreshCardSnapshot().catch(() => {});
   }
 
   // ---------------------------------------------------------------- 播放唤起
@@ -1744,9 +1758,15 @@ export class AppStore {
   }
 
   async saveWatchProgress(record: WatchHistoryRecord): Promise<void> {
+    const next: WatchHistoryRecord[] = [record];
+    for (let i = 0; i < this.watchHistory.length; i++) {
+      if (this.watchHistory[i].itemId !== record.itemId) {
+        next.push(this.watchHistory[i]);
+      }
+    }
+    this.watchHistory = next;
     await this.db.saveWatchHistory(record);
-    this.watchHistory = await this.db.listWatchHistory();
-    await this.refreshCardSnapshot();
+    this.refreshCardSnapshot().catch(() => {});
   }
 
   async deleteWatchHistoryItem(itemId: string): Promise<void> {
@@ -1766,6 +1786,14 @@ export class AppStore {
   }
 
   getSeriesGroups(): SeriesGroup[] {
+    if (
+      this.cachedSeriesMediaRef === this.mediaItems &&
+      this.cachedSeriesHiddenRef === this.hiddenFolders &&
+      this.cachedSeriesVaultRef === this.vaultEntries &&
+      this.cachedSeriesUnlocked === this.vaultUnlocked
+    ) {
+      return this.cachedSeriesGroups;
+    }
     const visible = this.getVisibleMediaItems();
     const map = new Map<string, SeriesGroup>();
     for (let i = 0; i < visible.length; i++) {
@@ -1794,6 +1822,11 @@ export class AppStore {
     groups.forEach(g => {
       g.episodes.sort((a, b) => (a.seasonNo !== b.seasonNo ? a.seasonNo - b.seasonNo : a.episodeNo - b.episodeNo));
     });
+    this.cachedSeriesMediaRef = this.mediaItems;
+    this.cachedSeriesHiddenRef = this.hiddenFolders;
+    this.cachedSeriesVaultRef = this.vaultEntries;
+    this.cachedSeriesUnlocked = this.vaultUnlocked;
+    this.cachedSeriesGroups = groups;
     return groups;
   }
 
@@ -1808,6 +1841,14 @@ export class AppStore {
    * 曲序按 trackNo（内嵌标签或文件名前缀）排，缺失时按曲名，避免每次进页面顺序乱跳。
    */
   getMusicAlbums(): MusicAlbum[] {
+    if (
+      this.cachedMusicMediaRef === this.mediaItems &&
+      this.cachedMusicHiddenRef === this.hiddenFolders &&
+      this.cachedMusicVaultRef === this.vaultEntries &&
+      this.cachedMusicUnlocked === this.vaultUnlocked
+    ) {
+      return this.cachedMusicAlbums;
+    }
     const map = new Map<string, MusicAlbum>();
     // 同一张专辑可能同时来自本机与 NAS：按「歌手 + 专辑」合并，曲目按标题/轨号/时长去重
     const seen = new Map<string, MediaItem>();
@@ -1854,6 +1895,11 @@ export class AppStore {
         return x.title.localeCompare(y.title, 'zh-CN');
       });
     });
+    this.cachedMusicMediaRef = this.mediaItems;
+    this.cachedMusicHiddenRef = this.hiddenFolders;
+    this.cachedMusicVaultRef = this.vaultEntries;
+    this.cachedMusicUnlocked = this.vaultUnlocked;
+    this.cachedMusicAlbums = albums;
     return albums;
   }
 

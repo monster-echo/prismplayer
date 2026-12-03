@@ -503,5 +503,50 @@ https://cdn.example.com/cinema.mp4`;
       expect(LibraryCatalog.filterSeries(series, 'plex', '2010').length).assertEqual(0);
     });
 
+    it('refreshes_plex_base_url_and_token_on_playback_resolve', 0, async () => {
+      const src: MediaSource = {
+        id: 's_plex',
+        name: 'plex',
+        type: 'plex',
+        baseUrl: 'https://192.168.1.99:32400',
+        rootPath: '/',
+        username: '',
+        password: 'new_tok',
+        allowInsecureTls: true,
+        cacheAlist302: false,
+        createdAt: 0,
+        lastScannedAt: 0
+      };
+      const item: MediaItem = {
+        id: 'plex_1',
+        sourceId: src.id,
+        sourceType: 'plex',
+        remotePath: '/movies/goldrush.avi',
+        streamUrl: 'http://10.0.0.2:32400/library/parts/9/17000/file.avi?X-Plex-Token=old_tok',
+        fileName: 'goldrush.avi',
+        fileSize: 0,
+        mediaType: 'movie',
+        seriesKey: 'plex_1',
+        seriesTitle: '淘金记',
+        seasonNo: 1,
+        episodeNo: 0,
+        title: '淘金记',
+        originalTitle: '',
+        year: 1925,
+        overview: '',
+        posterUrl: '',
+        backdropUrl: '',
+        rating: 0,
+        qualityTag: '',
+        tmdbId: 0,
+        durationMs: 0,
+        subtitleUrl: 'http://10.0.0.2:32400/library/streams/12?X-Plex-Token=old_tok',
+        addedAt: 0
+      };
+      const resolved = await RemoteSourceClient.resolvePlayableStream(item, src);
+      expect(resolved.streamUrl).assertEqual('https://192.168.1.99:32400/library/parts/9/17000/file.avi?X-Plex-Token=new_tok');
+      expect(resolved.subtitleUrl).assertEqual('http://10.0.0.2:32400/library/streams/12?X-Plex-Token=new_tok');
+    });
+
   });
 }

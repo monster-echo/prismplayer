@@ -1,5 +1,6 @@
-Version 1.0.10
-- Fixed playable buffer occasionally showing 0 on low-bitrate titles
-- Fall back to the proxy cache when the AVPlayer buffer snapshot expires
-- OSD now distinguishes playable buffer from proxy cache
-- Low-bitrate buffer target capped at 20s
+Version 1.0.11
+- Improved pull-to-refresh responsiveness with two-way binding and cached lookups
+- Fixed Continue Watching and history items not updating progress immediately after playback
+- Improved Plex playback compatibility (token refresh, HTTPS redirect TLS, download=1 fallback, and decoder stall fallback)
+- Moved player and proxy teardown off the UI thread to eliminate exit stutter
+- Back press from non-home tabs now returns to the home library before exiting

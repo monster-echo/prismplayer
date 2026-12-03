@@ -139,6 +139,9 @@ struct PlayerPage {
   private cachedSeekUntilMs: number = 0;
   private nativeVideoOnly: boolean = false;
   private nativeEverPlayed: boolean = false;
+  private nativePlayIssuedAt: number = 0;
+  private plexBypassDownloadParam: boolean = false;
+  private lastProgressSaveAt: number = 0;
   private pendingAc3Index: number = -1;
   private ac3Timer: number = -1;
   private ac3WaitStart: number = 0;
@@ -460,14 +463,14 @@ struct PlayerPage {
     }
 
     // Plex 流媒体端点对部分客户端会限速；download=1 走原文件直下路径。
-    // 仅对 /library/parts/ 生效，失败时仍由代理按普通 Range 处理。
+    // 若服务端禁止下载（如共享库返回 403），失败后自动回退到普通流路径重试。
     if (this.mediaItem.sourceType === 'plex' && rawUrl.includes('/library/parts/') &&
-        !rawUrl.includes('download=1')) {
+        !this.plexBypassDownloadParam && !rawUrl.includes('download=1')) {
       rawUrl += (rawUrl.includes('?') ? '&' : '?') + 'download=1';
     }
 
     // Route progressive network / SMB / Plex / Emby / S3 / WebDAV / Alist URL through C++ Range-Caching Proxy
-    const streamId = `s_${Date.now()}`;
+    const streamId = `s_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
     this.activeStreamId = streamId;
     const proxyCfg = RemoteSourceClient.buildProxyConfig(rawUrl, this.mediaSource);
     const proxied = prismNative.registerProxyStream(streamId, proxyCfg);
@@ -478,11 +481,11 @@ struct PlayerPage {
     this.clearAc3Timer();
     this.releaseAudioCompanion();
     this.nativeVideoOnly = false;
+    this.nativePlayIssuedAt = 0;
     this.nativeResolvedUrl = '';
     this.clearNativeStartWatchdog();
     if (this.nativePlayerId > 0) {
       try {
-        prismNative.stopPlayer(this.nativePlayerId);
         prismNative.destroyPlayer(this.nativePlayerId);
       } catch (_e) {
         // Ignore
@@ -622,6 +625,7 @@ struct PlayerPage {
             this.appliedStartSeek = true;
             prismNative.seekPlayer(pid, this.startPosMs, 2);
           }
+          this.nativePlayIssuedAt = Date.now();
           prismNative.playPlayer(pid);
           if (this.playbackRate !== 1.0) {
             prismNative.setPlayerRate(pid, this.playbackRate);
@@ -630,6 +634,7 @@ struct PlayerPage {
           this.applyResumeTrackSelection();
         } else if (ev.state === 3) {
           this.clearNativeStartWatchdog();
+          this.nativePlayIssuedAt = 0;
           this.nativeEverPlayed = true;
           this.isPlaying = true;
           if (this.pendingAc3Index >= 0) {
@@ -696,10 +701,18 @@ struct PlayerPage {
         }
       } else if (ev.type === 'error') {
         this.clearNativeStartWatchdog();
+        this.nativePlayIssuedAt = 0;
         this.isBuffering = false;
         this.isPlaying = false;
         hilog.error(0x0001, 'PrismPlay', 'native error code=%{public}d msg=%{public}s src=%{public}s pos=%{public}d',
           ev.errorCode || 0, this.sanitize(ev.errorMsg || ''), this.sourceTag(), this.positionMs);
+        if (this.mediaItem && this.mediaItem.sourceType === 'plex' && !this.plexBypassDownloadParam &&
+            !this.nativeEverPlayed) {
+          this.plexBypassDownloadParam = true;
+          this.showBriefToast('尝试普通流模式起播...');
+          this.startNativeEngine();
+          return;
+        }
         this.showBriefToast('正在切换至兼容解码模式...');
         this.switchEngine('ffmpeg_sw', `硬解报错 ${ev.errorCode || 0}`);
       }
@@ -800,12 +813,27 @@ struct PlayerPage {
   private nativeShouldFallbackForAudio(pid: number): boolean {
     try {
       const tracks = prismNative.getPlayerTracks(pid);
+      // 检查视频编码：老片（AVI/XviD/DivX/MPEG-2/WMV 等）硬件不支持时直接交软解，避免静默卡死
+      const videoTracks = tracks.filter(t => t.trackType === 1);
+      for (const v of videoTracks) {
+        const vm = (v.mimeType || '').toLowerCase();
+        if (!vm) continue;
+        if (vm.includes('mpeg2') || vm.includes('mp4v') || vm.includes('xvid') || vm.includes('divx') ||
+            vm.includes('wmv') || vm.includes('vc1') || vm.includes('rv') || vm.includes('vp6') ||
+            vm.includes('sorenson') || (vm.startsWith('video/') && !CodecCapability.supportsHardware(vm))) {
+          hilog.info(0x0001, 'PrismPlay', 'native video mime unsupported %{public}s -> ffmpeg', vm);
+          return true;
+        }
+      }
+
       const audio = tracks.filter(t => t.trackType === 0);
       if (audio.length === 0) return false;
       const isBad = (mime: string): boolean => {
         const m = (mime || '').toLowerCase();
         return m.includes('dts') || m.includes('truehd') || m.includes('true-hd') ||
-          m.includes('eac3') || m.includes('dolby');
+          m.includes('eac3') || m.includes('dolby') || m.includes('mp2') ||
+          m.includes('pcm') || m.includes('raw') || m.includes('vorbis') ||
+          m.includes('wma') || m.includes('cook') || m.includes('adpcm');
       };
       const isAc3 = (mime: string): boolean => {
         const m = (mime || '').toLowerCase();
@@ -813,6 +841,17 @@ struct PlayerPage {
       };
       const first = audio[0];
       if (!isBad(first.mimeType || '')) return false;
+
+      // 优先同语言或任意可硬解音轨（AAC/MP3/FLAC 等，不含 bad 与 AC3），其次原生 AC3
+      const playableSameLang = audio.find(t => !isBad(t.mimeType || '') && !isAc3(t.mimeType || '') && t.language === first.language);
+      const playableAny = audio.find(t => !isBad(t.mimeType || '') && !isAc3(t.mimeType || ''));
+      const directPick = playableSameLang || playableAny;
+      if (directPick) {
+        this.resumeAudioTrackIndex = directPick.index;
+        hilog.info(0x0001, 'PrismPlay', 'select compatible audio idx=%{public}d mime=%{public}s',
+          directPick.index, directPick.mimeType || '');
+        return false;
+      }
 
       // 只用原生 AC3：同语言优先，其次任意 AC3。
       const sameLangAc3 = audio.filter(t => isAc3(t.mimeType || '') && t.language === first.language);
@@ -833,7 +872,7 @@ struct PlayerPage {
         this.routeReason = `硬解 + 延迟 AC3 ${pick.language || ''}`;
         return false;
       }
-      hilog.info(0x0001, 'PrismPlay', 'native no AC3 track -> ffmpeg');
+      hilog.info(0x0001, 'PrismPlay', 'native no compatible audio track -> ffmpeg');
       return true;
     } catch (_e) {
       return false;
@@ -993,6 +1032,12 @@ struct PlayerPage {
         const isRemote = !!(this.mediaItem && this.mediaItem.streamUrl.startsWith('http'));
         hilog.error(0x0001, 'PrismPlay', 'ijk onError what=%{public}d extra=%{public}d src=%{public}s pos=%{public}d',
           what, extra, this.sourceTag(), this.positionMs);
+        if (this.mediaItem && this.mediaItem.sourceType === 'plex' && !this.plexBypassDownloadParam) {
+          this.plexBypassDownloadParam = true;
+          this.showBriefToast('尝试普通流模式重试...');
+          this.startIjkEngine();
+          return;
+        }
         this.errorBanner = Formatters.toFriendlyError(`what=${what}, extra=${extra}`, isRemote);
       }
     };
@@ -1182,6 +1227,7 @@ struct PlayerPage {
         if (this.isPlaying) {
           this.ijkPlayer.pause();
           this.isPlaying = false;
+          this.persistProgressNow();
         } else {
           this.ijkPlayer.start();
           this.isPlaying = true;
@@ -1289,12 +1335,19 @@ struct PlayerPage {
       this.trackPlaybackStall();
       this.activeCues = this.subtitle.buildActiveCues(this.positionMs, this.isPlaying);
 
+      if (this.isPlaying && !this.isSeekingSlider && this.positionMs > 2000 &&
+          Date.now() - this.lastProgressSaveAt >= 10000) {
+        this.persistProgressNow();
+      }
+
+      let proxyBytesServed = 0;
       if (this.activeStreamId) {
         try {
           const estimateByte = (this.streamTotalBytes > 0 && this.durationMs > 0)
             ? Math.floor((this.positionMs / this.durationMs) * this.streamTotalBytes)
             : -1;
           const st = prismNative.getProxyStats(this.activeStreamId, estimateByte);
+          proxyBytesServed = st.bytesServed;
           if (st.totalSize > 0) this.streamTotalBytes = st.totalSize;
           const totalReq = st.cacheHits + st.cacheMisses;
           const pct = totalReq > 0 ? Math.round((st.cacheHits / totalReq) * 100) : 0;
@@ -1341,6 +1394,19 @@ struct PlayerPage {
           this.diskCacheBytes = st.diskCacheBytes;
         } catch (_e) {
           // Ignore
+        }
+      }
+
+      // 安全兜底：已进入 PREPARED 且播放器已拿到数据（非网络慢），但 8 秒仍未吐首帧，说明硬解解码器挂起
+      if (this.engineMode === 'native_hw' && this.nativePlayerId > 0 && !this.nativeEverPlayed &&
+          this.nativePlayIssuedAt > 0 && Date.now() - this.nativePlayIssuedAt > 8000) {
+        const hasMediaBytes = this.isLocalPlayback() || this.playerBufferedMs > 500 || proxyBytesServed > 262144;
+        if (hasMediaBytes) {
+          this.nativePlayIssuedAt = 0;
+          hilog.warn(0x0001, 'PrismPlay', 'native decoder stalled after prepared (served=%{public}d), fallback to ffmpeg',
+            proxyBytesServed);
+          this.showBriefToast('系统解码未响应，切换兼容模式');
+          this.switchEngine('ffmpeg_sw', '硬解准备完成但未起播');
         }
       }
     }, 150);
@@ -1778,6 +1844,7 @@ struct PlayerPage {
 
   private persistProgressNow(finished: boolean = false): void {
     if (!this.mediaItem) return;
+    this.lastProgressSaveAt = Date.now();
     const nearEnd = this.durationMs > 10000 && (this.durationMs - this.positionMs) < 5000;
     // Forward the per-item burn-sub mask memory until a mask UI owns it
     const prev = this.store.getHistoryForItem(this.mediaItem.id);
@@ -1945,6 +2012,10 @@ struct PlayerPage {
     }
     if (this.subtitlePage !== 'none') {
       this.closeSubtitleFlow();
+      return true;
+    }
+    if (this.showQueue) {
+      this.showQueue = false;
       return true;
     }
     if (this.drawerTab !== 'none') {
@@ -2247,6 +2318,9 @@ struct PlayerPage {
               this.nativeSurfaceReady = true;
               this.startNativeEngine();
             })
+            .onDestroy(() => {
+              this.nativeSurfaceReady = false;
+            })
         } else {
           XComponent({
             id: 'ijk_video_surface',
@@ -2262,6 +2336,9 @@ struct PlayerPage {
                 this.ijkContext = ctx;
                 this.startIjkEngine();
               }
+            })
+            .onDestroy(() => {
+              this.ijkContext = null;
             })
         }
       }

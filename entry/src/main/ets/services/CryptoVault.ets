@@ -10,6 +10,7 @@ const LOG_TAG = 'PrismCryptoVault';
 
 export class CryptoVault {
   private static keyReady: boolean = false;
+  private static decryptCache: Map<string, string> = new Map();
 
   private static stringToBytes(str: string): Uint8Array {
     const encoder = new util.TextEncoder();
@@ -107,9 +108,15 @@ export class CryptoVault {
     if (!stored) {
       return '';
     }
+    const cached = CryptoVault.decryptCache.get(stored);
+    if (cached !== undefined) {
+      return cached;
+    }
     if (stored.startsWith('b64:')) {
       try {
-        return CryptoVault.bytesToString(CryptoVault.fromBase64(stored.substring(4)));
+        const plain = CryptoVault.bytesToString(CryptoVault.fromBase64(stored.substring(4)));
+        CryptoVault.decryptCache.set(stored, plain);
+        return plain;
       } catch (_e) {
         return '';
       }
@@ -151,7 +158,9 @@ export class CryptoVault {
       if (!result.outData) {
         return '';
       }
-      return CryptoVault.bytesToString(new Uint8Array(result.outData));
+      const plain = CryptoVault.bytesToString(new Uint8Array(result.outData));
+      CryptoVault.decryptCache.set(stored, plain);
+      return plain;
     } catch (e) {
       hilog.warn(0x0000, LOG_TAG, 'HUKS decrypt failed: %{public}s', e instanceof Error ? e.message : String(e));
       return '';

@@ -71,13 +71,22 @@ NativePlayerEngine::NativePlayerEngine(int32_t id) : id_(id) {
     }
 }
 
-NativePlayerEngine::~NativePlayerEngine() {
+void NativePlayerEngine::PrepareDestroy() {
+    SetEventCallback(nullptr);
     if (!surfaceId_.empty()) {
         XComponentBridge::Instance().RemoveSurfaceListener(surfaceId_);
+        surfaceId_.clear();
     }
     if (player_) {
         OH_AVPlayer_SetOnInfoCallback(player_, nullptr, nullptr);
         OH_AVPlayer_SetOnErrorCallback(player_, nullptr, nullptr);
+    }
+}
+
+NativePlayerEngine::~NativePlayerEngine() {
+    PrepareDestroy();
+    if (player_) {
+        OH_AVPlayer_Stop(player_);
         OH_AVPlayer_ReleaseSync(player_);
         player_ = nullptr;
     }

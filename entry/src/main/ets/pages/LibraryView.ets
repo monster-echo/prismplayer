@@ -111,6 +111,14 @@ export struct LibraryView {
     return h && !h.finished && h.positionMs > 5000 ? h.positionMs : 0;
   }
 
+  private progressKey(itemId: string): number {
+    return Math.round(this.getProgressRatio(itemId) * 100);
+  }
+
+  private heroItem(): MediaItem | null {
+    return this.getHeroItem();
+  }
+
   build() {
     Column() {
         // Sleek Cinema Header + Icon Search（固定 header）
@@ -155,7 +163,7 @@ export struct LibraryView {
         })
         .width('100%')
 
-        Refresh({ refreshing: this.refreshing }) {
+        Refresh({ refreshing: this.refreshing!! }) {
         Scroll(this.scroller) {
           Column({ space: 20 }) {
         // Hero Cinema Spotlight Banner
@@ -393,7 +401,7 @@ export struct LibraryView {
                       this.onPlayDirect(matched, rec.positionMs);
                     }
                   })
-                }, (rec: WatchHistoryRecord) => rec.itemId)
+                }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.positionMs}_${rec.durationMs}_${rec.updatedAt}`)
               }
             }.edgeEffect(EdgeEffect.Spring)
             .scrollable(ScrollDirection.Horizontal)
@@ -500,7 +508,7 @@ export struct LibraryView {
                     })
                   }
                   .width(this.breakpoint === 'sm' ? 132 : 148)
-                }, (item: MediaItem) => item.id)
+                }, (item: MediaItem) => `${item.id}_${this.progressKey(item.id)}_${item.posterUrl}_${item.title}`)
               }
             }
             .scrollable(ScrollDirection.Horizontal)
@@ -594,7 +602,7 @@ export struct LibraryView {
                     onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
                   })
                 }
-              }, (item: MediaItem) => item.id)
+              }, (item: MediaItem) => `${item.id}_${this.progressKey(item.id)}_${item.posterUrl}_${item.title}`)
             }
             .width('100%')
           }
@@ -688,8 +696,12 @@ export struct LibraryView {
     .backgroundColor($r('app.color.bg_primary'))
     .onRefreshing(async () => {
       this.refreshing = true;
-      await this.store.reloadAllData();
-      this.refreshing = false;
+      this.heroImgFailed = false;
+      try {
+        await this.store.reloadAllData();
+      } finally {
+        this.refreshing = false;
+      }
     })
     }
   }

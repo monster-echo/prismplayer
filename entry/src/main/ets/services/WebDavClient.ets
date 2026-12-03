@@ -308,14 +308,15 @@ export class WebDavClient {
     if (isDouyinStream) {
       headers['referer'] = 'https://www.douyin.com/';
     }
+    const isHeadOnly = rangeStart === 0 && rangeEnd === -2;
     if (authHeader) {
       headers['authorization'] = authHeader;
     }
-    if (rangeStart >= 0 && rangeEnd >= rangeStart) {
+    if (!isHeadOnly && rangeStart >= 0 && rangeEnd >= rangeStart) {
       headers['range'] = `bytes=${rangeStart}-${rangeEnd}`;
     }
 
-    const req = new rcp.Request(url, 'GET', headers);
+    const req = new rcp.Request(url, isHeadOnly ? 'HEAD' : 'GET', headers);
     req.configuration = {
       security: {
         remoteValidation: allowInsecure ? 'skip' : 'system'

@@ -96,7 +96,7 @@ export struct HistoryView {
         }
         .width('100%')
 
-        Refresh({ refreshing: this.refreshing }) {
+        Refresh({ refreshing: this.refreshing!! }) {
         Column() {
         if (this.store.getVisibleWatchHistory().length === 0) {
           Column({ space: 10 }) {
@@ -218,7 +218,7 @@ export struct HistoryView {
                   .border({ width: 0.8, color: $r('app.color.fill_strong') })
                   .onClick(() => this.onOpenDetail(this.resolveItem(rec)))
                 }
-              }, (rec: WatchHistoryRecord) => rec.itemId)
+              }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.positionMs}_${rec.durationMs}_${rec.finished ? 1 : 0}_${rec.updatedAt}`)
             }
             .columnsTemplate(this.gridTemplate())
             .columnsGap(12)

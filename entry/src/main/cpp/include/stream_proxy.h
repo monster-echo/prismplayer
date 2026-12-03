@@ -113,6 +113,7 @@ private:
         int64_t rangeStart,
         int64_t rangeEnd,
         bool headOnly,
+        bool allowInsecureTls,
         int redirectDepth,
         int prefetchSlot);
     using StreamDataCallback = std::function<bool(const uint8_t*, size_t)>;
@@ -183,6 +184,7 @@ private:
     // VLC 式读前缓冲：一条 keep-alive 上游连接 + 后台预取，避免每 1MB 重新建 TCP。
     struct HttpConn {
         int fd = -1;
+        std::atomic<int> rawFd{-1};
         std::mutex opMutex;
         int64_t lastUsedMs = 0;
         ~HttpConn();

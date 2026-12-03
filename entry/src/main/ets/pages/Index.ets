@@ -29,6 +29,7 @@ struct Index {
   @Local activeTab: number = 0;
   @Local sidebarCollapsed: boolean = false;
   @Local hoverNav: number = -1;
+  private lastBackPressAt: number = 0;
 
   aboutToAppear(): void {
     // 音乐服务要拿到 AbilityContext 才能申请后台音频长时任务
@@ -58,6 +59,27 @@ struct Index {
       this.store.pendingLaunchItem = null;
       this.launchPlayer(target, 0);
     }
+  }
+
+  onBackPress(): boolean {
+    if (this.store.initialized && !this.store.privacyAccepted) {
+      return true;
+    }
+    if (this.activeTab !== 0) {
+      this.activeTab = 0;
+      return true;
+    }
+    const now = Date.now();
+    if (now - this.lastBackPressAt <= 2000) {
+      return false;
+    }
+    this.lastBackPressAt = now;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: '再按一次退出应用' });
+    } catch (_e) {
+      // Ignore
+    }
+    return true;
   }
 
   private pushRoute(url: string, params?: Object): void {

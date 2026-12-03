@@ -44,6 +44,7 @@ public:
     ~NativePlayerEngine();
 
     int32_t Id() const { return id_; }
+    void PrepareDestroy();
     bool BindSurface(const std::string& surfaceId);
     int32_t SetUrlSource(const std::string& url);
     int32_t SetFdSource(int32_t fd, int64_t offset, int64_t size);

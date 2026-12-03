@@ -28,6 +28,13 @@ export function getProxyStats(_streamId: string): ProxyStreamStats {
     cacheMisses: 0,
     cachedBytes: 0,
     totalSize: 0,
+    lastReadPos: 0,
+    bufferedAheadBytes: 0,
+    bufferedStartBytes: 0,
+    bufferedEndBytes: 0,
+    upstreamBytes: 0,
+    diskBytes: 0,
+    diskCacheBytes: 0,
     resolvedUrl: ''
   };
 }

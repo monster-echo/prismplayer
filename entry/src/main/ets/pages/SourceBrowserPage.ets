@@ -397,7 +397,7 @@ struct SourceBrowserPage {
                 .width('100%')
                 .padding({ top: 64 })
               } else {
-                Refresh({ refreshing: this.refreshing }) {
+                Refresh({ refreshing: this.refreshing!! }) {
                 List({ space: 8 }) {
                   ForEach(this.getFilteredEntries(), (entry: RemoteFileEntry) => {
                     ListItem() {

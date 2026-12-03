@@ -441,7 +441,7 @@ export struct CatalogPage {
 
       Column() {
         PageShell({ maxWidth: 1100 }) {
-          Refresh({ refreshing: this.refreshing }) {
+          Refresh({ refreshing: this.refreshing!! }) {
             Scroll(this.scroller) {
               Column({ space: 16 }) {
                 Row() {
@@ -503,7 +503,7 @@ export struct CatalogPage {
                               onPlay: () => this.playItem(item)
                             })
                           }
-                        }, (item: MediaItem) => item.id)
+                        }, (item: MediaItem) => `${item.id}_${Math.round(this.progressRatio(item.id) * 100)}_${item.posterUrl}_${item.title}`)
                     }
                     .width('100%')
                   }

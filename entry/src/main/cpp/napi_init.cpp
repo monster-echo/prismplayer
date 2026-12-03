@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -367,12 +368,25 @@ napi_value DestroyPlayer(napi_env env, napi_callback_info info) {
     int32_t id = 0;
     if (argc >= 1) napi_get_value_int32(env, args[0], &id);
 
-    std::lock_guard<std::mutex> lock(g_playersMutex);
-    g_players.erase(id);
-    auto cit = g_playerCallbacks.find(id);
-    if (cit != g_playerCallbacks.end()) {
-        napi_release_threadsafe_function(cit->second, napi_tsfn_abort);
-        g_playerCallbacks.erase(cit);
+    std::unique_ptr<prism::NativePlayerEngine> doomed;
+    {
+        std::lock_guard<std::mutex> lock(g_playersMutex);
+        auto it = g_players.find(id);
+        if (it != g_players.end()) {
+            doomed = std::move(it->second);
+            g_players.erase(it);
+        }
+        auto cit = g_playerCallbacks.find(id);
+        if (cit != g_playerCallbacks.end()) {
+            napi_release_threadsafe_function(cit->second, napi_tsfn_abort);
+            g_playerCallbacks.erase(cit);
+        }
+    }
+    if (doomed) {
+        doomed->PrepareDestroy();
+        std::thread([p = std::move(doomed)]() mutable {
+            p.reset();
+        }).detach();
     }
     napi_value undef;
     napi_get_undefined(env, &undef);

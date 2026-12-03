@@ -141,7 +141,7 @@ struct MusicLibraryPage {
 
       Column() {
         PageShell({ maxWidth: 1100 }) {
-          Refresh({ refreshing: this.refreshing }) {
+          Refresh({ refreshing: this.refreshing!! }) {
             Scroll() {
               Column({ space: 16 }) {
                 Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {

@@ -133,6 +133,35 @@ export class RemoteSourceClient {
       };
     }
 
+    if ((source && source.type === 'plex') || item.sourceType === 'plex') {
+      let plexUrl = item.streamUrl;
+      let plexSub = item.subtitleUrl;
+      if (source) {
+        const cleanBase = PlexClient.normalizeBaseUrl(source.baseUrl);
+        if (cleanBase && plexUrl.includes('/library/parts/')) {
+          const partIdx = plexUrl.indexOf('/library/parts/');
+          plexUrl = `${cleanBase}${plexUrl.substring(partIdx)}`;
+        }
+        if (source.password) {
+          const tok = encodeURIComponent(source.password.trim());
+          if (plexUrl.includes('X-Plex-Token=')) {
+            plexUrl = plexUrl.replace(/X-Plex-Token=[^&]*/i, `X-Plex-Token=${tok}`);
+          } else {
+            plexUrl += (plexUrl.includes('?') ? '&' : '?') + `X-Plex-Token=${tok}`;
+          }
+          if (plexSub) {
+            plexSub = plexSub.includes('X-Plex-Token=')
+              ? plexSub.replace(/X-Plex-Token=[^&]*/i, `X-Plex-Token=${tok}`)
+              : plexSub + (plexSub.includes('?') ? '&' : '?') + `X-Plex-Token=${tok}`;
+          }
+        }
+      }
+      return {
+        streamUrl: plexUrl,
+        subtitleUrl: plexSub
+      };
+    }
+
     return {
       streamUrl: item.streamUrl,
       subtitleUrl: item.subtitleUrl

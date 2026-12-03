@@ -177,7 +177,7 @@ struct MediaDetailPage {
         }
       })
 
-      Refresh({ refreshing: this.refreshing }) {
+      Refresh({ refreshing: this.refreshing!! }) {
       Scroll() {
         Column({ space: 18 }) {
           // Cinema Backdrop + Poster + Core Identity
