@@ -127,7 +127,7 @@ export struct PosterCard {
               .backgroundColor('#CC5E8BFF')
           } else if (this.qualityTag) {
             Text(this.qualityTag.split(' · ')[0])
-              .fontSize(9)
+              .fontSize(10)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.accent_cyan'))
               .padding({ left: 6, right: 6, top: 3, bottom: 3 })

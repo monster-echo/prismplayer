@@ -118,7 +118,7 @@ export struct SubtitleTracksPage {
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
         Text(this.session.langBadge(track.langTag))
-          .fontSize(9)
+          .fontSize(10)
           .fontColor('#94A3B8')
           .padding({ left: 5, right: 5, top: 1, bottom: 1 })
           .borderRadius(4)

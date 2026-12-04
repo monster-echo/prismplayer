@@ -1,6 +1,4 @@
-Version 1.0.11
-- Improved pull-to-refresh responsiveness with two-way binding and cached lookups
-- Fixed Continue Watching and history items not updating progress immediately after playback
-- Improved Plex playback compatibility (token refresh, HTTPS redirect TLS, download=1 fallback, and decoder stall fallback)
-- Moved player and proxy teardown off the UI thread to eliminate exit stutter
-- Back press from non-home tabs now returns to the home library before exiting
+1.0.12
+
+· Raised the remaining 9fp labels to 10fp
+· More reliable source removal confirmation

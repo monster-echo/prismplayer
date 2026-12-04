@@ -2663,7 +2663,7 @@ struct PlayerPage {
             .width('100%')
             .margin({ top: 2 })
             Text('代理缓存 48×1MB（蓝=当前已缓存，绿=有，红=缺）')
-              .fontSize(9)
+              .fontSize(10)
               .fontColor('#94A3B8')
               .maxLines(1)
           }

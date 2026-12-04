@@ -63,19 +63,22 @@ export struct SourcesView {
   }
 
   private confirmDeleteSource(src: MediaSource): void {
-    this.getUIContext().showAlertDialog({
-      title: `移除片源「${src.name}」`,
-      message: '会移除该片源在影库中的条目与观看记录，不影响服务器上的文件。',
-      primaryButton: {
-        value: '取消',
-        action: () => {}
-      },
-      secondaryButton: {
-        value: '确认移除',
-        fontColor: $r('app.color.danger'),
-        action: () => { this.store.deleteSource(src.id); }
-      }
-    });
+    // 菜单子窗口还在收起动画里时立刻弹 Dialog 会被吞掉，等菜单退场再弹。
+    setTimeout((): void => {
+      this.getUIContext().showAlertDialog({
+        title: `移除片源「${src.name}」`,
+        message: '会移除该片源在影库中的条目与观看记录，不影响服务器上的文件。',
+        primaryButton: {
+          value: '取消',
+          action: () => {}
+        },
+        secondaryButton: {
+          value: '确认移除',
+          fontColor: $r('app.color.danger'),
+          action: () => { this.store.deleteSource(src.id); }
+        }
+      });
+    }, 120);
   }
 
   build() {

@@ -78,7 +78,7 @@ export struct SubtitleMaskPage {
                 .border({ width: 1, color: '#553B82F6' })
 
               Text('字幕遮挡黑条')
-                .fontSize(9)
+                .fontSize(10)
                 .fontColor('#94A3B8')
                 .position({ x: 10, y: Math.min(this.previewHeight - 18, Math.max(6, this.bandTop() + 5)) })
             }
