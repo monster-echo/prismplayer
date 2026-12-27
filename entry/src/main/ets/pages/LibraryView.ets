@@ -1,12 +1,14 @@
+import { AddMediaButton } from '../components/AddMediaButton';
 import { AppConstants, BreakpointType } from '../common/Constants';
 import { Formatters } from '../common/Formatters';
 import { Layout } from '../common/Layout';
 import { MediaArtwork } from '../common/MediaArtwork';
-import { appMenuOptions } from '../common/MenuSurface';
 import { MediaItem, MusicAlbum, SeriesGroup, WatchHistoryRecord } from '../common/Types';
 import { MusicLibrary } from '../components/MusicLibrary';
+import { CinemaSpotlight } from '../components/CinemaSpotlight';
 import { PosterCard } from '../components/PosterCard';
 import { AppStore } from '../services/AppStore';
+import { CatalogLaunchPreset, DecadeCount, LibraryCatalog } from '../services/LibraryCatalog';
 
 @ComponentV2
 export struct LibraryView {
@@ -16,27 +18,77 @@ export struct LibraryView {
   @Param onOpenSeries: (series: SeriesGroup) => void = () => {};
   @Param onPlayDirect: (item: MediaItem, startPosMs: number) => void = () => {};
   @Param onGoSources: () => void = () => {};
+  @Param onAddSource: (cloud?: boolean) => void = () => {};
+  @Param onOpenOnlineMedia: () => void = () => {};
+  @Param onOpenWifiTransfer: () => void = () => {};
   @Param onOpenSearch: () => void = () => {};
   @Param onOpenVault: () => void = () => {};
   @Param onPlayAlbum: (album: MusicAlbum) => void = () => {};
   @Param onPlayMovieList: (items: MediaItem[]) => void = () => {};
   @Param onOpenMusicPlayer: () => void = () => {};
   /** 打开分类独立页：movie / tv / music / local / favorite */
-  @Param onOpenLibrary: (target: string) => void = () => {};
+  @Param onOpenLibrary: (target: string, preset?: CatalogLaunchPreset) => void = () => {};
 
   @Local store: AppStore = AppStore.getInstance();
-  @Local heroImgFailed: boolean = false;
   @Local refreshing: boolean = false;
   private scroller: Scroller = new Scroller();
-  /** 首页每个分类只露前 N 个，完整列表在分类 chip 页 */
-  private homeLimit: number = 6;
+  /** 首页横向海报轨展示数量，完整列表在分类页 */
+  private railLimit: number = 12;
 
-  private homeMovies(): MediaItem[] {
-    return this.getFilteredMovies().slice(0, this.homeLimit);
+  private cachedHistoryMapRef: WatchHistoryRecord[] | null = null;
+  private cachedHistoryMap: Map<string, WatchHistoryRecord> = new Map<string, WatchHistoryRecord>();
+  private cachedMoviesRef: MediaItem[] | null = null;
+  private cachedMoviesList: MediaItem[] = [];
+  private cachedRecentMovies: MediaItem[] = [];
+  private cachedUnwatchedMovies: MediaItem[] = [];
+  private cachedUhdMovies: MediaItem[] = [];
+  private cachedTopRatedMovies: MediaItem[] = [];
+  private cachedDecades: DecadeCount[] = [];
+  private cachedWatchedMoviesRef: WatchHistoryRecord[] | null = null;
+  private cachedWatchedMovies: MediaItem[] = [];
+
+  private historyMap(): Map<string, WatchHistoryRecord> {
+    if (this.cachedHistoryMapRef === this.store.watchHistory) {
+      return this.cachedHistoryMap;
+    }
+    this.cachedHistoryMap = LibraryCatalog.buildHistoryMap(this.store.watchHistory);
+    this.cachedHistoryMapRef = this.store.watchHistory;
+    return this.cachedHistoryMap;
+  }
+
+  private ensureMovieRails(): void {
+    const visible = this.store.getVisibleMediaItems();
+    const hist = this.store.watchHistory;
+    if (this.cachedMoviesRef !== visible) {
+      const movies = visible.filter(it => it.mediaType === 'movie');
+      this.cachedMoviesList = movies;
+      this.cachedRecentMovies = LibraryCatalog.sortItems(movies, 'recent').slice(0, this.railLimit);
+      this.cachedUhdMovies = LibraryCatalog.uhdMovies(movies, this.railLimit);
+      this.cachedTopRatedMovies = LibraryCatalog.topRatedMovies(movies, this.railLimit);
+      this.cachedDecades = LibraryCatalog.decadeStats(movies);
+      this.cachedMoviesRef = visible;
+      this.cachedWatchedMoviesRef = null;
+    }
+    if (this.cachedWatchedMoviesRef !== hist) {
+      const hMap = this.historyMap();
+      this.cachedUnwatchedMovies = LibraryCatalog.unwatchedPopularMovies(this.cachedMoviesList, hMap, this.railLimit);
+      this.cachedWatchedMovies = LibraryCatalog.recentlyWatchedMovies(this.cachedMoviesList, hist, this.railLimit);
+      this.cachedWatchedMoviesRef = hist;
+    }
+  }
+
+  private isItemWatched(itemId: string): boolean {
+    const h = this.historyMap().get(itemId);
+    return !!h && h.finished;
+  }
+
+  private railCardWidth(): number {
+    const columns = Layout.cardColumns(this.contentWidth, this.breakpoint === 'sm' ? 92 : 135, 12, 7);
+    return Math.floor((this.contentWidth - (columns - 1) * 12) / columns);
   }
 
   private homeSeries(): SeriesGroup[] {
-    return this.getFilteredSeries().slice(0, this.homeLimit);
+    return LibraryCatalog.sortSeries(this.getFilteredSeries(), 'recent').slice(0, this.railLimit);
   }
 
   private getLocalMovies(): MediaItem[] {
@@ -67,7 +119,8 @@ export struct LibraryView {
   }
 
   private getFilteredMovies(): MediaItem[] {
-    return this.store.getVisibleMediaItems().filter(it => it.mediaType === 'movie');
+    this.ensureMovieRails();
+    return this.cachedMoviesList;
   }
 
   private getFilteredSeries(): SeriesGroup[] {
@@ -82,22 +135,47 @@ export struct LibraryView {
     return this.store.getMusicTracks().length;
   }
 
+  private cachedContinueHistRef: WatchHistoryRecord[] | null = null;
+  private cachedContinueList: WatchHistoryRecord[] = [];
+  private cachedHeroMediaRef: MediaItem[] | null = null;
+  private cachedHeroContinueRef: WatchHistoryRecord[] | null = null;
+  private cachedHeroResult: MediaItem | null = null;
+
   private getContinueWatching(): WatchHistoryRecord[] {
-    return this.store.getVisibleWatchHistory().filter(h => !h.finished && h.positionMs > 2000).slice(0, 10);
+    const visibleHist = this.store.getVisibleWatchHistory();
+    if (this.cachedContinueHistRef === visibleHist) {
+      return this.cachedContinueList;
+    }
+    const list = visibleHist.filter(h => LibraryCatalog.resumePosition(h) > 0).slice(0, 11);
+    this.cachedContinueHistRef = visibleHist;
+    this.cachedContinueList = list;
+    return list;
   }
 
   private getHeroItem(): MediaItem | null {
-    // 音乐条目不做影院焦点图，聚焦图只属于电影 / 剧集
-    const visible = this.store.getVisibleMediaItems().filter(it => it.mediaType !== 'track');
-    if (visible.length === 0) return null;
+    const visibleAll = this.store.getVisibleMediaItems();
     const recent = this.getContinueWatching();
-    if (recent.length > 0) {
-      const found = visible.find(m => m.id === recent[0].itemId);
-      if (found) return found;
+    if (this.cachedHeroMediaRef === visibleAll && this.cachedHeroContinueRef === recent) {
+      return this.cachedHeroResult;
     }
-    // 默认不拿本机私人视频当「影库精选」；最近看过的本机视频仍可上焦点图
-    const nonLocal = visible.filter(it => it.sourceType !== 'local');
-    return nonLocal.length > 0 ? nonLocal[0] : visible[0];
+    // 音乐条目不做影院焦点图，聚焦图只属于电影 / 剧集
+    const visible = visibleAll.filter(it => it.mediaType !== 'track');
+    let hero: MediaItem | null = null;
+    if (visible.length > 0) {
+      if (recent.length > 0) {
+        const found = visible.find(m => m.id === recent[0].itemId);
+        if (found) hero = found;
+      }
+      if (!hero) {
+        // 默认不拿本机私人视频当「影库精选」；最近看过的本机视频仍可上焦点图
+        const nonLocal = visible.filter(it => it.sourceType !== 'local');
+        hero = nonLocal.length > 0 ? nonLocal[0] : visible[0];
+      }
+    }
+    this.cachedHeroMediaRef = visibleAll;
+    this.cachedHeroContinueRef = recent;
+    this.cachedHeroResult = hero;
+    return hero;
   }
 
   private getProgressRatio(itemId: string): number {
@@ -108,602 +186,739 @@ export struct LibraryView {
 
   private resumeMs(itemId: string): number {
     const h = this.store.getHistoryForItem(itemId);
-    return h && !h.finished && h.positionMs > 5000 ? h.positionMs : 0;
+    return LibraryCatalog.resumePosition(h);
   }
 
   private progressKey(itemId: string): number {
     return Math.round(this.getProgressRatio(itemId) * 100);
   }
 
-  private heroItem(): MediaItem | null {
-    return this.getHeroItem();
+  private otherInProgress(): WatchHistoryRecord[] {
+    const featuredId = this.getHeroItem()?.id;
+    return this.getContinueWatching().filter(h => h.itemId !== featuredId).slice(0, 10);
+  }
+
+  private hasNetworkSource(): boolean {
+    return this.store.sources.some(src => src.type !== 'local');
+  }
+
+  private emptyLibrary(): boolean {
+    return this.store.getVisibleMediaItems().length === 0;
+  }
+
+  @Builder
+  libraryHeader(overImage: boolean) {
+    Row({ space: 6 }) {
+      if (this.breakpoint === 'sm') {
+        Image($r('app.media.ic_brand_prism')).width(32).height(32)
+      }
+      Column({ space: 2 }) {
+        Text(this.breakpoint === 'sm' ? '棱镜播放器' : '影库')
+          .fontSize(this.breakpoint === 'sm' ? 19 : 24)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(overImage ? Color.White : $r('app.color.text_primary'))
+          .maxLines(1)
+        if (this.store.isScanning || (!overImage && !this.emptyLibrary())) {
+          Text(this.headerSummary()).fontSize(12).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(overImage ? Color.White : $r('app.color.text_body_muted'))
+        }
+      }
+      .layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.magnifyingglass')).fontSize(19)
+          .fontColor([overImage ? Color.White : $r('app.color.text_primary')])
+      }
+      .width(42).height(42).accessibilityText('搜索影库')
+      .backgroundColor(overImage ? '#580C1423' : $r('app.color.bg_elevated'))
+      .onClick(() => this.onOpenSearch())
+
+      AddMediaButton({
+        compact: true,
+        overImage: overImage,
+        onConnect: (cloud: boolean) => this.onAddSource(cloud),
+        onLink: () => this.onOpenOnlineMedia(),
+        onManage: () => this.onGoSources(),
+        onVault: () => this.onOpenVault(),
+        onTransfer: () => this.onOpenWifiTransfer()
+      })
+    }
+    .padding({ left: Layout.gutter(this.breakpoint), right: Layout.gutter(this.breakpoint),
+      top: 12, bottom: 12 })
+    .width('100%')
   }
 
   build() {
     Column() {
-        // Sleek Cinema Header + Icon Search（固定 header）
-        Row({ space: 10 }) {
-          Row({ space: 10 }) {
-            if (this.breakpoint === 'sm') {
-              Image($r('app.media.ic_brand_prism'))
-                .width(36)
-                .height(36)
-            }
-            Column({ space: 1 }) {
-              Text('棱镜播放器')
-                .fontSize(21)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Text(this.headerSummary())
-                .fontSize(11)
-                .fontColor(this.store.isScanning ? $r('app.color.accent_blue') : $r('app.color.text_body_muted'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .alignItems(HorizontalAlign.Start)
-          }
-          .layoutWeight(1)
-          .alignItems(VerticalAlign.Center)
-
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.magnifyingglass'))
-              .fontSize(16)
-              .fontColor([$r('app.color.text_primary')])
-          }
-          .width(38)
-          .height(38)
-          .backgroundColor($r('app.color.bg_elevated'))
-          .border({ width: 0.8, color: $r('app.color.fill_strong') })
-          .onClick(() => this.onOpenSearch())
-        }
-        .padding({
-          left: Layout.gutter(this.breakpoint),
-          right: Layout.gutter(this.breakpoint),
-          top: 16
-        })
-        .width('100%')
-
-        Refresh({ refreshing: this.refreshing!! }) {
+      if (this.breakpoint !== 'sm' || !this.getHeroItem()) {
+        this.libraryHeader(false)
+      }
+      Refresh({ refreshing: this.refreshing!! }) {
         Scroll(this.scroller) {
-          Column({ space: 20 }) {
-        // Hero Cinema Spotlight Banner
-        if (this.getHeroItem() !== null) {
-          Stack({ alignContent: Alignment.BottomStart }) {
-            if ((this.getHeroItem()!.backdropUrl || this.getHeroItem()!.posterUrl) && !this.heroImgFailed) {
-              Image(MediaArtwork.resolve(this.getHeroItem()!.backdropUrl || this.getHeroItem()!.posterUrl))
+          Column() {
+            if (this.getHeroItem()) {
+              Stack({ alignContent: Alignment.TopStart }) {
+                CinemaSpotlight({
+                  item: this.getHeroItem()!,
+                  resumeMs: this.resumeMs(this.getHeroItem()!.id),
+                  duration: this.historyMap().get(this.getHeroItem()!.id)?.durationMs || this.getHeroItem()!.durationMs,
+                  breakpoint: this.breakpoint,
+                  onPlay: (item: MediaItem, position: number) => this.onPlayDirect(item, position),
+                  onDetails: (item: MediaItem) => this.onOpenMovie(item)
+                })
+                if (this.breakpoint === 'sm') {
+                  this.libraryHeader(true)
+                }
+              }
+              .width('100%')
+              .padding({ left: this.breakpoint === 'sm' ? 0 : Layout.gutter(this.breakpoint),
+                right: this.breakpoint === 'sm' ? 0 : Layout.gutter(this.breakpoint) })
+            }
+            Column({ space: 18 }) {
+              if (!this.emptyLibrary()) {
+                Scroll() {
+                  Row({ space: 4 }) {
+                    this.navChip('全部', 'all', true)
+                    this.navChip('电影', 'movie', false)
+                    this.navChip('剧集', 'tv', false)
+                    this.navChip('音乐', 'music', false)
+                    this.navChip('本地', 'local', false)
+                    this.navChip('收藏', 'favorite', false)
+                  }
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
                 .width('100%')
-                .height(Layout.heroHeight(this.breakpoint))
-                .objectFit(ImageFit.Cover)
-                .borderRadius(18)
-                .onError(() => {
-                  this.heroImgFailed = true;
-                })
-            } else {
-              Stack({ alignContent: Alignment.TopEnd }) {
-                Column()
-                  .width('100%')
-                  .height(Layout.heroHeight(this.breakpoint))
-                  .linearGradient({
-                    angle: 135,
-                    colors: [
-                      [MediaArtwork.paletteFor(this.getHeroItem()!.title).top, 0],
-                      [MediaArtwork.paletteFor(this.getHeroItem()!.title).bottom, 1]
-                    ]
-                  })
-                  .borderRadius(18)
-                Image($r('app.media.art_cinema_motif'))
-                  .width(260)
-                  .height(150)
-                  .objectFit(ImageFit.Contain)
-                  .margin({ top: 12, right: 8 })
+                .align(Alignment.Start)
+                .clip(true)
               }
-              .width('100%')
-              .height(Layout.heroHeight(this.breakpoint))
-              .borderRadius(18)
-            }
-
-            Column()
-              .width('100%')
-              .height(Layout.heroHeight(this.breakpoint))
-              .linearGradient({
-                angle: 180,
-                colors: [['#1A0A0B0F', 0], ['#880A0B0F', 0.45], ['#F00A0B0F', 1]]
-              })
-              .borderRadius(18)
-
-            Column({ space: 8 }) {
-              Row({ space: 8 }) {
-                Text('影库精选')
-                  .fontSize(10)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(Color.White)
-                  .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                  .borderRadius(6)
-                  .backgroundColor($r('app.color.accent_blue'))
-                if (this.getHeroItem()!.qualityTag) {
-                  Text(this.getHeroItem()!.qualityTag)
-                    .fontSize(10)
+              // Continue Watching Rail
+              if (this.otherInProgress().length > 0) {
+                Column({ space: 10 }) {
+                  Text('继续观看')
+                    .fontSize(18)
                     .fontWeight(FontWeight.Bold)
-                    .fontColor($r('app.color.accent_cyan'))
-                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                    .borderRadius(6)
-                    .backgroundColor('#800A0B0F')
-                    .border({ width: 0.5, color: '#4438BDF8' })
-                }
-                if (this.getHeroItem()!.rating > 0) {
-                  Row({ space: 3 }) {
-                    SymbolGlyph($r('sys.symbol.star_fill'))
-                      .fontSize(12)
-                      .fontColor([$r('app.color.accent_gold')])
-                    Text(this.getHeroItem()!.rating.toFixed(1))
-                      .fontSize(10)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor($r('app.color.accent_gold'))
-                  }
-                  .padding({ left: 7, right: 7, top: 3, bottom: 3 })
-                  .borderRadius(6)
-                  .backgroundColor('#800A0B0F')
-                }
-              }
+                    .fontColor($r('app.color.text_primary'))
 
-              Text(this.getHeroItem()!.title)
-                .fontSize(this.breakpoint === 'xl' ? 32 : (this.breakpoint === 'sm' ? 21 : 27))
-                .fontWeight(FontWeight.Bold)
-                .fontColor(Color.White)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .textShadow({ radius: 8, color: '#CC000000', offsetX: 0, offsetY: 2 })
+                  Scroll() {
+                    Row({ space: 12 }) {
+                      ForEach(this.otherInProgress(), (rec: WatchHistoryRecord) => {
+                        Column({ space: 6 }) {
+                          Stack({ alignContent: Alignment.Bottom }) {
+                            Stack() {
+                              Column() {
+                                SymbolGlyph($r('sys.symbol.play_circle_fill'))
+                                  .fontSize(32)
+                                  .fontColor([MediaArtwork.paletteFor(rec.title).accent])
+                              }
+                              .width(216)
+                              .height(122)
+                              .justifyContent(FlexAlign.Center)
+                              .linearGradient({
+                                angle: 145,
+                                colors: [
+                                  [MediaArtwork.paletteFor(rec.title).top, 0],
+                                  [MediaArtwork.paletteFor(rec.title).bottom, 1]
+                                ]
+                              })
+                              .borderRadius(12)
+                              if (rec.posterUrl) {
+                                Image(MediaArtwork.resolve(rec.posterUrl))
+                                  .width(216)
+                                  .height(122)
+                                  .objectFit(ImageFit.Cover)
+                                  .borderRadius(12)
+                              }
+                            }.width(216).height(122).borderRadius(12).clip(true)
 
-              Text(
-                this.getHeroItem()!.overview ||
-                `${this.getHeroItem()!.qualityTag || '高清电影'} · WebDAV / NAS 原盘直连${this.getHeroItem()!.fileSize > 0 ? ' · ' + Formatters.formatBytes(this.getHeroItem()!.fileSize) : ''}`
-              )
-                .fontSize(12)
-                .lineHeight(18)
-                .fontColor('#D9EEF2FA')
-                .maxLines(2)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .constraintSize({ maxWidth: this.breakpoint === 'sm' ? 560 : 680 })
+                            Column()
+                              .width(216)
+                              .height(122)
+                              .linearGradient({
+                                angle: 180,
+                                colors: [['#00000000', 0.4], ['#CC0A0B0F', 1]]
+                              })
+                              .borderRadius(12)
 
-              Row({ space: 10 }) {
-                Button() {
-                  Row({ space: 6 }) {
-                    SymbolGlyph($r('sys.symbol.play_fill'))
-                      .fontSize(13)
-                      .fontColor([Color.White])
-                    Text('立即播放')
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Bold)
-                      .fontColor(Color.White)
-                  }
-                }
-                .height(38)
-                .padding({ left: 16, right: 16 })
-                .backgroundColor($r('app.color.accent_blue'))
-                .borderRadius(10)
-                .shadow({ radius: 12, color: '#665E8BFF', offsetX: 0, offsetY: 4 })
-                .onClick(() => {
-                  const hero = this.getHeroItem()!;
-                  const hist = this.store.getHistoryForItem(hero.id);
-                  this.onPlayDirect(hero, hist && !hist.finished ? hist.positionMs : 0);
-                })
+                            Column({ space: 5 }) {
+                              Text(`续播 ${Formatters.formatDuration(rec.positionMs)}`)
+                                .fontSize(10)
+                                .fontWeight(FontWeight.Medium)
+                                .fontColor(Color.White)
+                                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                                .borderRadius(5)
+                                .backgroundColor('#B3000000')
+                                .alignSelf(ItemAlign.Start)
 
-                Button('影片详情')
-                  .height(38)
-                  .padding({ left: 14, right: 14 })
-                  .fontSize(13)
-                  .fontColor(Color.White)
-                  .backgroundColor('#80191D2A')
-                  .borderRadius(10)
-                  .border({ width: 0.8, color: $r('app.color.fill_strong') })
-                  .onClick(() => {
-                    this.onOpenMovie(this.getHeroItem()!);
-                  })
-              }
-              .padding({ top: 4 })
-            }
-            .padding(20)
-            .alignItems(HorizontalAlign.Start)
-          }
-          .width('100%')
-          .borderRadius(18)
-          .border({ width: 1, color: $r('app.color.fill_strong') })
-          .shadow({ radius: 18, color: '#80000000', offsetX: 0, offsetY: 8 })
-        }
-
-        // Continue Watching Rail
-        if (this.getContinueWatching().length > 0) {
-          Column({ space: 10 }) {
-            Text('继续观看')
-              .fontSize(16)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('app.color.text_primary'))
-
-            Scroll() {
-              Row({ space: 12 }) {
-                ForEach(this.getContinueWatching(), (rec: WatchHistoryRecord) => {
-                  Column({ space: 6 }) {
-                    Stack({ alignContent: Alignment.Bottom }) {
-                      if (rec.posterUrl) {
-                        Image(MediaArtwork.resolve(rec.posterUrl))
+                              if (rec.durationMs > 0) {
+                                Row() {
+                                  Row()
+                                    .width(`${Math.min(100, rec.positionMs / rec.durationMs * 100)}%`)
+                                    .height(3)
+                                    .backgroundColor($r('app.color.accent_blue'))
+                                }
+                                .width('100%')
+                                .height(3)
+                                .backgroundColor('#66FFFFFF')
+                                .borderRadius(2)
+                              }
+                            }
+                            .width(216)
+                            .padding(8)
+                          }
                           .width(216)
                           .height(122)
-                          .objectFit(ImageFit.Cover)
                           .borderRadius(12)
-                      } else {
+                          .clip(true)
+
+                          Text(rec.title)
+                            .fontSize(13)
+                            .fontWeight(FontWeight.Medium)
+                            .fontColor($r('app.color.text_primary'))
+                            .maxLines(1)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .width(216)
+                        }
+                        .onClick(() => {
+                          const matched = this.store.getVisibleMediaItems().find(m => m.id === rec.itemId);
+                          if (matched) {
+                            this.onPlayDirect(matched, rec.positionMs);
+                          }
+                        })
+                      }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.posterUrl}_${rec.title}_${rec.positionMs}_${rec.durationMs}_${rec.updatedAt}`)
+                    }
+                  }.edgeEffect(EdgeEffect.Spring)
+                  .scrollable(ScrollDirection.Horizontal)
+                  .align(Alignment.TopStart)
+                  .scrollBar(BarState.Off)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+
+              // 最近入库的电影（横向海报轨）
+              if (this.getFilteredMovies().length > 0) {
+                Column({ space: 10 }) {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text('最近入库的电影')
+                        .fontSize(17)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor($r('app.color.text_primary'))
+                      Text(`${this.getFilteredMovies().length} 部电影`)
+                        .fontSize(11)
+                        .fontColor($r('app.color.text_body_muted'))
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    Blank()
+                    this.moreLink(() => this.onOpenLibrary('movie', { initialTab: 'library', sort: 'recent' }))
+                  }
+                  .width('100%')
+
+                  Scroll() {
+                    Row({ space: 12 }) {
+                      ForEach(this.recentMoviesRail(), (item: MediaItem) => {
                         Column() {
-                          SymbolGlyph($r('sys.symbol.play_circle_fill'))
-                            .fontSize(32)
-                            .fontColor([MediaArtwork.paletteFor(rec.title).accent])
+                          PosterCard({
+                            title: item.title,
+                            subtitle: this.movieSubtitle(item),
+                            posterUrl: item.posterUrl,
+                            qualityTag: item.qualityTag,
+                            rating: item.rating,
+                            progressRatio: this.getProgressRatio(item.id),
+                            watched: this.isItemWatched(item.id),
+                            onSelect: () => this.onOpenMovie(item),
+                            onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
+                          })
                         }
-                        .width(216)
-                        .height(122)
-                        .justifyContent(FlexAlign.Center)
-                        .linearGradient({
-                          angle: 145,
-                          colors: [
-                            [MediaArtwork.paletteFor(rec.title).top, 0],
-                            [MediaArtwork.paletteFor(rec.title).bottom, 1]
-                          ]
-                        })
-                        .borderRadius(12)
-                      }
-
-                      Column()
-                        .width(216)
-                        .height(122)
-                        .linearGradient({
-                          angle: 180,
-                          colors: [['#00000000', 0.4], ['#CC0A0B0F', 1]]
-                        })
-                        .borderRadius(12)
-
-                      Column({ space: 5 }) {
-                        Text(`续播 ${Formatters.formatDuration(rec.positionMs)}`)
-                          .fontSize(10)
-                          .fontWeight(FontWeight.Medium)
-                          .fontColor(Color.White)
-                          .padding({ left: 7, right: 7, top: 2, bottom: 2 })
-                          .borderRadius(5)
-                          .backgroundColor('#B3000000')
-                          .alignSelf(ItemAlign.Start)
-
-                        Row() {
-                          Row()
-                            .width(`${rec.durationMs > 0 ? Math.min(100, Math.max(5, Math.round((rec.positionMs / rec.durationMs) * 100))) : 15}%`)
-                            .height(3)
-                            .backgroundColor($r('app.color.accent_blue'))
-                        }
-                        .width('100%')
-                        .height(3)
-                        .backgroundColor('#66FFFFFF')
-                        .borderRadius(2)
-                      }
-                      .width(216)
-                      .padding(8)
+                        .width(this.railCardWidth())
+                      }, (item: MediaItem) => `rec_${item.id}_${item.posterUrl}_${item.title}_${this.progressKey(item.id)}_${this.isItemWatched(item.id) ? 1 : 0}`)
                     }
-                    .width(216)
-                    .height(122)
-                    .borderRadius(12)
-                    .border({ width: 0.8, color: $r('app.color.fill_strong') })
+                  }
+                  .scrollable(ScrollDirection.Horizontal)
+                  .scrollBar(BarState.Off)
+                  .edgeEffect(EdgeEffect.Spring)
+                  .align(Alignment.TopStart)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
 
-                    Text(rec.title)
-                      .fontSize(13)
-                      .fontWeight(FontWeight.Medium)
+              }
+
+              // 本机视频 Rail：只在混合影库出现；全是本机时电影网格已经完整
+              if (this.getLocalMovies().length > 0 && this.hasNonLocalVideo()) {
+                Column({ space: 10 }) {
+                  Row({ space: 8 }) {
+                    Text('本机视频')
+                      .fontSize(16)
+                      .fontWeight(FontWeight.Bold)
                       .fontColor($r('app.color.text_primary'))
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
-                      .width(216)
+                    Text(`${this.getLocalMovies().length} 部`)
+                      .fontSize(11)
+                      .fontColor($r('app.color.text_body_muted'))
+                    Blank()
+                    Text('查看全部')
+                      .fontSize(12)
+                      .fontColor($r('app.color.accent_blue'))
+                      .height(32)
+                      .padding({ left: 10, right: 10 })
+                      .borderRadius(16)
+                      .onClick(() => this.onOpenLibrary('local'))
                   }
-                  .onClick(() => {
-                    const matched = this.store.mediaItems.find(m => m.id === rec.itemId);
-                    if (matched) {
-                      this.onPlayDirect(matched, rec.positionMs);
+                  .width('100%')
+
+                  Scroll() {
+                    Row({ space: 12 }) {
+                      ForEach(this.getLocalMovies().slice(0, 10), (item: MediaItem) => {
+                        Column() {
+                          PosterCard({
+                            title: item.title,
+                            subtitle: item.year > 0 ? `${item.year}` : (item.qualityTag || '视频'),
+                            posterUrl: item.posterUrl,
+                            qualityTag: item.qualityTag,
+                            rating: item.rating,
+                            progressRatio: this.getProgressRatio(item.id),
+                            onSelect: () => this.onOpenMovie(item),
+                            onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
+                          })
+                        }
+                        .width(this.breakpoint === 'sm' ? 132 : 148)
+                      }, (item: MediaItem) => `${item.id}_${this.progressKey(item.id)}_${item.posterUrl}_${item.title}`)
                     }
-                  })
-                }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.positionMs}_${rec.durationMs}_${rec.updatedAt}`)
-              }
-            }.edgeEffect(EdgeEffect.Spring)
-            .scrollable(ScrollDirection.Horizontal)
-            .align(Alignment.TopStart)
-            .scrollBar(BarState.Off)
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-
-        // 分类入口 + 管理菜单：分类都进独立页，首页只做「全部」的发现流
-        Row({ space: 8 }) {
-          Scroll() {
-            Row({ space: 6 }) {
-              this.navChip('全部', 'all', true)
-              this.navChip('电影', 'movie', false)
-              this.navChip('剧集', 'tv', false)
-              this.navChip('音乐', 'music', false)
-              this.navChip('本地', 'local', false)
-              this.navChip('收藏', 'favorite', false)
-            }
-          }
-          .scrollable(ScrollDirection.Horizontal)
-          .scrollBar(BarState.Off)
-          .layoutWeight(1)
-          .align(Alignment.Start)
-          .clip(true)
-
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.ellipsis_circle'))
-              .fontSize(18)
-              .fontColor([$r('app.color.text_secondary')])
-          }
-          .width(34)
-          .height(34)
-          .backgroundColor($r('app.color.bg_elevated'))
-          .border({ width: 0.7, color: $r('app.color.fill_strong') })
-          .bindMenu([
-            {
-              value: '管理网络片源',
-              action: () => this.onGoSources()
-            },
-            {
-              value: '从相册导入视频',
-              action: () => { this.store.importFromGallery(); }
-            },
-            {
-              value: '导入文件（视频 / 音乐）',
-              action: () => { this.store.importLocalVideos(); }
-            },
-            {
-              value: '添加本机视频 / 文件夹',
-              action: () => { this.store.pickLocalMedia(); }
-            },
-            {
-              value: this.store.vaultUnlocked ? '锁定私密空间' : '私密文件夹解锁 / 管理',
-              action: () => {
-                if (this.store.vaultUnlocked) {
-                  this.store.lockVault();
-                } else {
-                  this.onOpenVault();
-                }
-              }
-            }
-          ], appMenuOptions())
-        }
-        .width('100%')
-
-        // 本机视频 Rail：只在混合影库出现；全是本机时电影网格已经完整
-        if (this.getLocalMovies().length > 0 && this.hasNonLocalVideo()) {
-          Column({ space: 10 }) {
-            Row({ space: 8 }) {
-              Text('本机视频')
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Text(`${this.getLocalMovies().length} 部`)
-                .fontSize(11)
-                .fontColor($r('app.color.text_body_muted'))
-              Blank()
-              Text('查看全部')
-                .fontSize(12)
-                .fontColor($r('app.color.accent_blue'))
-                .height(32)
-                .padding({ left: 10, right: 10 })
-                .borderRadius(16)
-                .onClick(() => this.onOpenLibrary('local'))
-            }
-            .width('100%')
-
-            Scroll() {
-              Row({ space: 12 }) {
-                ForEach(this.getLocalMovies().slice(0, 10), (item: MediaItem) => {
-                  Column() {
-                    PosterCard({
-                      title: item.title,
-                      subtitle: item.year > 0 ? `${item.year}` : (item.qualityTag || '视频'),
-                      posterUrl: item.posterUrl,
-                      qualityTag: item.qualityTag,
-                      rating: item.rating,
-                      progressRatio: this.getProgressRatio(item.id),
-                      onSelect: () => this.onOpenMovie(item),
-                      onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
-                    })
                   }
-                  .width(this.breakpoint === 'sm' ? 132 : 148)
-                }, (item: MediaItem) => `${item.id}_${this.progressKey(item.id)}_${item.posterUrl}_${item.title}`)
+                  .scrollable(ScrollDirection.Horizontal)
+                  .scrollBar(BarState.Off)
+                  .edgeEffect(EdgeEffect.Spring)
+                  .align(Alignment.TopStart)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
-            }
-            .scrollable(ScrollDirection.Horizontal)
-            .scrollBar(BarState.Off)
-            .edgeEffect(EdgeEffect.Spring)
-            .align(Alignment.TopStart)
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
 
-        // Series Section
-        if (this.getFilteredSeries().length > 0) {
-          Column({ space: 10 }) {
-            Row() {
-              Text('剧集')
-                .fontSize(17)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Blank()
-              if (this.getFilteredSeries().length > this.homeLimit) {
-                this.moreLink(() => this.onOpenLibrary('tv'))
-              }
-            }
-            .width('100%')
-
-            GridRow({
-              columns: 12,
-              gutter: { x: 14, y: 16 },
-              breakpoints: {
-                value: ['600vp', '840vp', '1440vp'],
-                reference: BreakpointsReference.ComponentSize
-              }
-            }) {
-              ForEach(this.homeSeries(), (grp: SeriesGroup) => {
-                GridCol({ span: { xs: 4, sm: 3, md: 2, lg: 2 } }) {
-                  PosterCard({
-                    title: grp.title,
-                    subtitle: this.seriesSubtitle(grp),
-                    posterUrl: grp.posterUrl,
-                    rating: grp.rating,
-                    episodeCountLabel: `${grp.episodes.length} 集`,
-                    onSelect: () => this.onOpenSeries(grp),
-                    onPlay: () => {
-                      const first = grp.episodes.length > 0 ? grp.episodes[0] : null;
-                      if (first) this.onPlayDirect(first, this.resumeMs(first.id));
+              // 最近入库的剧集（横向海报轨）
+              if (this.getFilteredSeries().length > 0) {
+                Column({ space: 10 }) {
+                  Row({ space: 8 }) {
+                    Column({ space: 2 }) {
+                      Text('最近入库的剧集')
+                        .fontSize(17)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor($r('app.color.text_primary'))
+                      Text(`${this.getFilteredSeries().length} 部剧集`)
+                        .fontSize(11)
+                        .fontColor($r('app.color.text_body_muted'))
                     }
+                    .alignItems(HorizontalAlign.Start)
+                    Blank()
+                    this.moreLink(() => this.onOpenLibrary('tv', { initialTab: 'recommended' }))
+                  }
+                  .width('100%')
+
+                  Scroll() {
+                    Row({ space: 12 }) {
+                      ForEach(this.homeSeries(), (grp: SeriesGroup) => {
+                        Column() {
+                          PosterCard({
+                            title: grp.title,
+                            subtitle: this.seriesSubtitle(grp),
+                            posterUrl: grp.posterUrl,
+                            rating: grp.rating,
+                            episodeCountLabel: `${grp.episodes.length} 集`,
+                            onSelect: () => this.onOpenSeries(grp),
+                            onPlay: () => {
+                              const first = grp.episodes.length > 0 ? grp.episodes[0] : null;
+                              if (first) this.onPlayDirect(first, this.resumeMs(first.id));
+                            }
+                          })
+                        }
+                        .width(this.railCardWidth())
+                      }, (grp: SeriesGroup) => `${grp.seriesKey}_${grp.episodes.length}_${grp.posterUrl}_${grp.title}`)
+                    }
+                  }
+                  .scrollable(ScrollDirection.Horizontal)
+                  .scrollBar(BarState.Off)
+                  .edgeEffect(EdgeEffect.Spring)
+                  .align(Alignment.TopStart)
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+
+              if (this.getFilteredMovies().length > 0) {
+                // 按画质 / 状态 / 年代快速浏览（Plex 风格紧凑分类胶囊条）
+                Column({ space: 8 }) {
+                  Text('按分类浏览')
+                    .fontSize(14)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor($r('app.color.text_primary'))
+                  Scroll() {
+                    Row({ space: 8 }) {
+                      this.browsePill('未观看', () => this.onOpenLibrary('movie', { initialTab: 'library', watchFilter: 'unwatched' }))
+                      if (this.uhdMoviesRail().length > 0) {
+                        this.browsePill(`4K 超清 · ${this.uhdMoviesRail().length}`, () => this.onOpenLibrary('movie', { initialTab: 'library', resolution: '4k' }))
+                      }
+                      if (this.topRatedMoviesRail().length > 0) {
+                        this.browsePill('高分口碑', () => this.onOpenLibrary('movie', { initialTab: 'library', sort: 'rating' }))
+                      }
+                      ForEach(this.decadeStatsList(), (dc: DecadeCount) => {
+                        this.browsePill(`${dc.label} · ${dc.count}`, () => this.onOpenLibrary('movie', { initialTab: 'library', decade: dc.decade }))
+                      }, (dc: DecadeCount) => dc.decade)
+                    }
+                  }
+                  .scrollable(ScrollDirection.Horizontal)
+                  .scrollBar(BarState.Off)
+                  .align(Alignment.Start)
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+
+              // 未观看的热门电影（Plex 风格策展轨）
+              if (this.getFilteredMovies().length > this.railLimit && this.unwatchedMoviesRail().length >= 3) {
+                this.movieRailSection(
+                  '未观看的热门电影',
+                  '按评分与新旧推荐',
+                  this.unwatchedMoviesRail(),
+                  'unw',
+                  () => this.onOpenLibrary('movie', { initialTab: 'library', watchFilter: 'unwatched', sort: 'rating' })
+                )
+              }
+
+              // 4K 超清影院
+              if (this.uhdMoviesRail().length >= 2) {
+                this.movieRailSection(
+                  '4K 超清影院',
+                  '原盘与 HDR / 4K 精选',
+                  this.uhdMoviesRail(),
+                  'uhd',
+                  () => this.onOpenLibrary('movie', { initialTab: 'library', resolution: '4k' })
+                )
+              }
+
+              // 高分口碑佳作
+              if (this.topRatedMoviesRail().length >= 3) {
+                this.movieRailSection(
+                  '高分口碑佳作',
+                  '评分 7.0 以上精选',
+                  this.topRatedMoviesRail(),
+                  'top',
+                  () => this.onOpenLibrary('movie', { initialTab: 'library', sort: 'rating' })
+                )
+              }
+
+              // 最近观看的电影
+              if (this.watchedMoviesRail().length > 0) {
+                this.movieRailSection(
+                  '最近观看的电影',
+                  '回看已看影片',
+                  this.watchedMoviesRail(),
+                  'wat',
+                  () => this.onOpenLibrary('movie', { initialTab: 'library', watchFilter: 'watched' })
+                )
+              }
+
+              // 全部里的音乐：只摆前几张专辑，完整列表在「音乐」分类
+              if (this.musicAlbumCount() > 0) {
+                Column({ space: 10 }) {
+                  Row() {
+                    Text('音乐')
+                      .fontSize(17)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor($r('app.color.text_primary'))
+                    Blank()
+                    Row({ space: 8 }) {
+                      Text(`${this.musicAlbumCount()} 张 · ${this.musicTrackCount()} 首`)
+                        .fontSize(11)
+                        .fontColor($r('app.color.text_body_muted'))
+                      this.moreLink(() => this.onOpenLibrary('music'))
+                    }
+                  }
+                  .width('100%')
+
+                  MusicLibrary({
+                    breakpoint: this.breakpoint,
+                    compact: true,
+                    onPlayAlbum: (album: MusicAlbum) => this.onPlayAlbum(album),
+                    onOpenPlayer: () => this.onOpenMusicPlayer(),
+                    onImportFolder: () => { this.store.pickLocalMedia(); }
                   })
                 }
-              }, (grp: SeriesGroup) => grp.seriesKey)
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-
-        // Movies Section
-        if (this.getFilteredMovies().length > 0) {
-          Column({ space: 10 }) {
-            Row() {
-              Text('电影')
-                .fontSize(17)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Blank()
-              if (this.getFilteredMovies().length > this.homeLimit) {
-                this.moreLink(() => this.onOpenLibrary('movie'))
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
               }
-            }
-            .width('100%')
 
-            GridRow({
-              columns: 12,
-              gutter: { x: 14, y: 16 },
-              breakpoints: {
-                value: ['600vp', '840vp', '1440vp'],
-                reference: BreakpointsReference.ComponentSize
-              }
-            }) {
-              ForEach(this.homeMovies(), (item: MediaItem) => {
-                GridCol({ span: { xs: 4, sm: 3, md: 2, lg: 2 } }) {
-                  PosterCard({
-                    title: item.title,
-                    subtitle: this.movieSubtitle(item),
-                    posterUrl: item.posterUrl,
-                    qualityTag: item.qualityTag,
-                    rating: item.rating,
-                    progressRatio: this.getProgressRatio(item.id),
-                    onSelect: () => this.onOpenMovie(item),
-                    onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
-                  })
+              if (this.emptyLibrary() && this.store.initialized && this.store.isScanning) {
+                LoadingProgress().width(32).height(32).color($r('app.color.accent_blue'))
+              } else if (this.emptyLibrary() && this.store.initialized) {
+                Column({ space: 18 }) {
+                  Column({ space: 6 }) {
+                    Text(this.hasNetworkSource() ? '将影片加入影库' : '视频放在哪里？')
+                      .fontSize(27).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
+                    Text(this.store.scanIssue !== 'none' ? this.store.scanStatusText
+                      : (this.hasNetworkSource() ? '可以先浏览已连接的片源，或扫描目录整理影片。' : '选择自己的视频，开始第一次播放。'))
+                      .fontSize(14).fontColor($r('app.color.text_body_muted'))
+                  }
+                  .width('100%').constraintSize({ maxWidth: 680 })
+                  .alignItems(HorizontalAlign.Start)
+                  .padding({ top: 4, bottom: 4 })
+
+                  Grid() {
+                    if (this.hasNetworkSource()) {
+                      GridItem() {
+                        this.emptyActionCard(
+                          $r('sys.symbol.externaldrive'),
+                          '浏览已连接的片源',
+                          '查看文件、扫描入库或检查连接',
+                          true,
+                          () => this.onGoSources()
+                        )
+                      }
+                    }
+                    GridItem() {
+                      this.emptyActionCard(
+                        $r('sys.symbol.picture_2'),
+                        '相册视频',
+                        '选择手机拍摄或保存的视频',
+                        !this.hasNetworkSource(),
+                        () => {
+                          this.store.importFromGallery().then((imported: MediaItem[]) => {
+                            if (imported.length === 1 && imported[0].mediaType !== 'track') {
+                              this.onPlayDirect(imported[0], 0);
+                            }
+                          });
+                        }
+                      )
+                    }
+                    GridItem() {
+                      this.emptyActionCard(
+                        $r('sys.symbol.folder'),
+                        '本机文件夹',
+                        '打开下载目录中的视频和音乐',
+                        false,
+                        () => { this.store.pickLocalMedia(); }
+                      )
+                    }
+                    GridItem() {
+                      this.emptyActionCard(
+                        $r('sys.symbol.externaldrive'),
+                        '连接 NAS / 网盘',
+                        '飞牛、群晖、WebDAV、Plex、Emby 等',
+                        false,
+                        () => { this.onAddSource(); }
+                      )
+                    }
+                    GridItem() {
+                      this.emptyActionCard(
+                        $r('sys.symbol.qrcode'),
+                        '电脑传片',
+                        '通过同一 Wi-Fi 传入视频和字幕',
+                        false,
+                        () => { this.onOpenWifiTransfer(); }
+                      )
+                    }
+                    GridItem() {
+                      this.emptyActionCard(
+                        $r('sys.symbol.link'),
+                        '视频链接',
+                        '粘贴视频直链或公开分享链接',
+                        false,
+                        () => { this.onOpenOnlineMedia(); }
+                      )
+                    }
+                  }
+                  .columnsTemplate(this.breakpoint === 'sm' ? '1fr' : '1fr 1fr')
+                  .columnsGap(12)
+                  .rowsGap(9)
+                  .width('100%')
+                  .constraintSize({ maxWidth: 680 })
+
+                  Text(`免费使用 ${AppConstants.FREE_MAX_SOURCES} 个网络片源，本机存储不限。`)
+                    .fontSize(11)
+                    .fontColor($r('app.color.text_body_muted'))
+                    .textAlign(TextAlign.Center)
+                    .padding({ top: 4 })
                 }
-              }, (item: MediaItem) => `${item.id}_${this.progressKey(item.id)}_${item.posterUrl}_${item.title}`)
-            }
-            .width('100%')
-          }
-          .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-
-        // 全部里的音乐：只摆前几张专辑，完整列表在「音乐」分类
-        if (this.musicAlbumCount() > 0) {
-          Column({ space: 10 }) {
-            Row() {
-              Text('音乐')
-                .fontSize(17)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('app.color.text_primary'))
-              Blank()
-              Row({ space: 8 }) {
-                Text(`${this.musicAlbumCount()} 张 · ${this.musicTrackCount()} 首`)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_body_muted'))
-                this.moreLink(() => this.onOpenLibrary('music'))
+                .width('100%')
+                .alignItems(HorizontalAlign.Center)
+                .padding({ bottom: 12 })
               }
             }
-            .width('100%')
-
-            MusicLibrary({
-              breakpoint: this.breakpoint,
-              compact: true,
-              onPlayAlbum: (album: MusicAlbum) => this.onPlayAlbum(album),
-              onOpenPlayer: () => this.onOpenMusicPlayer(),
-              onImportFolder: () => { this.store.pickLocalMedia(); }
+            .padding({
+              left: Layout.gutter(this.breakpoint),
+              right: Layout.gutter(this.breakpoint),
+              top: 16,
+              bottom: 32
             })
+            .width('100%')
           }
           .width('100%')
-          .alignItems(HorizontalAlign.Start)
-        }
-
-        if (this.getFilteredMovies().length === 0 && this.getFilteredSeries().length === 0 &&
-          this.musicAlbumCount() === 0) {
-          Column({ space: 12 }) {
-            SymbolGlyph($r('sys.symbol.movie'))
-              .fontSize(38)
-              .fontColor([$r('app.color.text_muted')])
-            Text('影库是空的')
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('app.color.text_primary'))
-            Text('手机里的视频，或你自己的 NAS / 网盘')
-              .fontSize(13)
-              .fontColor($r('app.color.text_body_muted'))
-              .textAlign(TextAlign.Center)
-            Row({ space: 10 }) {
-              Button('从相册导入视频')
-                .height(38)
-                .fontSize(13)
-                .fontColor(Color.White)
-                .backgroundColor($r('app.color.accent_blue'))
-                .borderRadius(10)
-                .onClick(() => {
-                  this.store.importFromGallery();
-                })
-              Button('连接 NAS / 网盘')
-                .height(38)
-                .fontSize(13)
-                .fontColor($r('app.color.text_primary'))
-                .backgroundColor($r('app.color.bg_elevated'))
-                .borderRadius(10)
-                .onClick(() => this.onGoSources())
-            }
-          }
-          .width('100%')
-          .padding({ top: 48, bottom: 48 })
-        }
+          .constraintSize({ maxWidth: Layout.contentMax(this.breakpoint) + Layout.gutter(this.breakpoint) * 2 })
+        }.edgeEffect(EdgeEffect.Spring)
+        .width('100%')
+        .height('100%')
+        .align(Alignment.Top)
+        .scrollBar(BarState.Off)
       }
-      .padding({
-        left: Layout.gutter(this.breakpoint),
-        right: Layout.gutter(this.breakpoint),
-        top: 16,
-        bottom: 32
-      })
+      .layoutWeight(1)
       .width('100%')
-      .constraintSize({ maxWidth: Layout.contentMax(this.breakpoint) + Layout.gutter(this.breakpoint) * 2 })
-    }.edgeEffect(EdgeEffect.Spring)
-    .width('100%')
-    .height('100%')
-    .align(Alignment.Top)
-    .scrollBar(BarState.Off)
+      .backgroundColor($r('app.color.bg_primary'))
+      .onRefreshing(async () => {
+        this.refreshing = true;
+        const started = Date.now();
+        try {
+          await this.store.reloadAllData();
+        } finally {
+          const elapsed = Date.now() - started;
+          if (elapsed < 260) {
+            await new Promise<void>(resolve => setTimeout(resolve, 260 - elapsed));
+          }
+          this.refreshing = false;
+        }
+      })
     }
-    .width('100%')
-    .height('100%')
-    .backgroundColor($r('app.color.bg_primary'))
-    .onRefreshing(async () => {
-      this.refreshing = true;
-      this.heroImgFailed = false;
-      try {
-        await this.store.reloadAllData();
-      } finally {
-        this.refreshing = false;
+  }
+
+  private recentMoviesRail(): MediaItem[] {
+    this.ensureMovieRails();
+    return this.cachedRecentMovies;
+  }
+
+  private unwatchedMoviesRail(): MediaItem[] {
+    this.ensureMovieRails();
+    return this.cachedUnwatchedMovies;
+  }
+
+  private uhdMoviesRail(): MediaItem[] {
+    this.ensureMovieRails();
+    return this.cachedUhdMovies;
+  }
+
+  private topRatedMoviesRail(): MediaItem[] {
+    this.ensureMovieRails();
+    return this.cachedTopRatedMovies;
+  }
+
+  private watchedMoviesRail(): MediaItem[] {
+    this.ensureMovieRails();
+    return this.cachedWatchedMovies;
+  }
+
+  private decadeStatsList(): DecadeCount[] {
+    this.ensureMovieRails();
+    return this.cachedDecades;
+  }
+
+  @Builder
+  emptyActionCard(icon: Resource, title: string, desc: string, primary: boolean, onTap: () => void) {
+    Row({ space: 12 }) {
+      Column() {
+        SymbolGlyph(icon)
+          .fontSize(20)
+          .fontColor([primary ? Color.White : $r('app.color.accent_blue')])
       }
-    })
+      .width(42)
+      .height(42)
+      .borderRadius(11)
+      .backgroundColor(primary ? $r('app.color.accent_blue') : $r('app.color.fill_subtle'))
+      .justifyContent(FlexAlign.Center)
+
+      Column({ space: 3 }) {
+        Text(title)
+          .fontSize(15)
+          .fontWeight(FontWeight.Bold)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(desc)
+          .fontSize(12)
+          .fontColor($r('app.color.text_body_muted'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Image($r('app.media.ic_chevron_right'))
+        .width(16)
+        .height(16)
+        .fillColor($r('app.color.text_muted'))
     }
+    .width('100%')
+    .padding({ left: 14, right: 14, top: 11, bottom: 11 })
+    .borderRadius(14)
+    .backgroundColor($r('app.color.bg_elevated'))
+    .border({
+      width: primary ? 1.2 : 0.8,
+      color: primary ? $r('app.color.accent_blue') : $r('app.color.border_subtle')
+    })
+    .alignItems(VerticalAlign.Center)
+    .focusable(true)
+    .onClick(onTap)
+  }
+
+  @Builder
+  browsePill(label: string, onTap: () => void) {
+    Text(label)
+      .fontSize(12)
+      .fontWeight(FontWeight.Medium)
+      .fontColor($r('app.color.text_primary'))
+      .height(34)
+      .padding({ left: 14, right: 14 })
+      .borderRadius(8)
+      .backgroundColor($r('app.color.bg_elevated'))
+      .border({ width: 0.7, color: $r('app.color.border_subtle') })
+      .focusable(true)
+    .onClick(onTap)
+  }
+
+  @Builder
+  movieRailSection(title: string, subtitle: string, items: MediaItem[], keyPrefix: string, onMore: () => void) {
+    Column({ space: 10 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(title)
+            .fontSize(17)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('app.color.text_primary'))
+          Text(subtitle)
+            .fontSize(11)
+            .fontColor($r('app.color.text_body_muted'))
+        }
+        .alignItems(HorizontalAlign.Start)
+        Blank()
+        this.moreLink(onMore)
+      }
+      .width('100%')
+
+      Scroll() {
+        Row({ space: 12 }) {
+          ForEach(items, (item: MediaItem) => {
+            Column() {
+              PosterCard({
+                title: item.title,
+                subtitle: this.movieSubtitle(item),
+                posterUrl: item.posterUrl,
+                qualityTag: item.qualityTag,
+                rating: item.rating,
+                progressRatio: this.getProgressRatio(item.id),
+                watched: this.isItemWatched(item.id),
+                onSelect: () => this.onOpenMovie(item),
+                onPlay: () => this.onPlayDirect(item, this.resumeMs(item.id))
+              })
+            }
+            .width(this.railCardWidth())
+          }, (item: MediaItem) => `${keyPrefix}_${item.id}_${this.progressKey(item.id)}_${this.isItemWatched(item.id) ? 1 : 0}`)
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+      .align(Alignment.TopStart)
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   @Builder
@@ -721,16 +936,14 @@ export struct LibraryView {
   @Builder
   navChip(label: string, target: string, active: boolean) {
     Text(label)
-      .fontSize(11)
+      .fontSize(14)
       .fontWeight(active ? FontWeight.Bold : FontWeight.Normal)
       .fontColor(active ? Color.White : $r('app.color.text_secondary'))
-      .padding({ left: 9, right: 9, top: 7, bottom: 7 })
-      .borderRadius(13)
-      .backgroundColor(active ? $r('app.color.accent_blue') : $r('app.color.bg_elevated'))
-      .border({
-        width: 0.8,
-        color: active ? $r('app.color.accent_blue') : $r('app.color.fill_strong')
-      })
+      .height(36)
+      .padding({ left: 9, right: 9 })
+      .borderRadius(12)
+      .backgroundColor(active ? '#2563EB' : Color.Transparent)
+      .focusable(true)
       .onClick(() => {
         if (target === 'all') {
           this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });

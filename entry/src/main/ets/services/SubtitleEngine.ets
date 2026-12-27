@@ -13,8 +13,11 @@ export class SubtitleEngine {
     const cleanContent = content.replace(/^\uFEFF/, '');
     const lowerUrl = sourceUrl.toLowerCase();
     const trimmed = cleanContent.trim();
-    let format: 'ass' | 'ssa' | 'srt' | 'vtt' = 'srt';
-    if (lowerUrl.endsWith('.ass') || trimmed.includes('[Script Info]') || trimmed.includes('[V4+ Styles]')) {
+    let format: 'ass' | 'ssa' | 'srt' | 'vtt' | 'smi' = 'srt';
+    const head = trimmed.substring(0, 400).toLowerCase();
+    if (lowerUrl.endsWith('.smi') || lowerUrl.endsWith('.sami') || head.includes('<sami')) {
+      format = 'smi';
+    } else if (lowerUrl.endsWith('.ass') || trimmed.includes('[Script Info]') || trimmed.includes('[V4+ Styles]')) {
       format = 'ass';
     } else if (lowerUrl.endsWith('.ssa') || trimmed.includes('[V4 Styles]')) {
       format = 'ssa';
@@ -23,7 +26,9 @@ export class SubtitleEngine {
     }
 
     let cues: SubtitleCue[] = [];
-    if (format === 'ass' || format === 'ssa') {
+    if (format === 'smi') {
+      cues = SubtitleEngine.parseSami(cleanContent);
+    } else if (format === 'ass' || format === 'ssa') {
       cues = SubtitleEngine.parseAss(cleanContent);
     } else {
       cues = SubtitleEngine.parseSrtOrVtt(cleanContent);
@@ -70,19 +75,28 @@ export class SubtitleEngine {
     // Content fallback: sample the first cues and split into lines
     let zhLines = 0;
     let enLines = 0;
+    let koLines = 0;
+    let jaLines = 0;
     const sampleLimit = Math.min(cues.length, 30);
     for (let i = 0; i < sampleLimit; i++) {
       const lines = cues[i].text.split('\n');
       for (let j = 0; j < lines.length; j++) {
         const line = lines[j].trim();
         if (!line) continue;
-        if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(line)) {
+        if (/[\uac00-\ud7af]/.test(line)) {
+          koLines++;
+        } else if (/[\u3040-\u30ff]/.test(line)) {
+          jaLines++;
+        } else if (/[\u4e00-\u9fff\u3400-\u4dbf]/.test(line)) {
           zhLines++;
         } else if (/[A-Za-z]{2,}/.test(line)) {
           enLines++;
         }
       }
     }
+    // 韩文/日文优先于英文判定：韩语字幕里也有少量拉丁字符（制作组信息），别被判成英文
+    if (koLines > 0 && koLines >= Math.max(zhLines, enLines)) return 'ko';
+    if (jaLines > 0 && jaLines >= Math.max(zhLines, enLines)) return 'ja';
     if (zhLines > 0 && enLines > 0) return 'zh-en';
     if (zhLines > 0) return 'zh';
     if (enLines > 0) return 'en';
@@ -91,6 +105,62 @@ export class SubtitleEngine {
 
   // Line-level language filter for bilingual cues; returns the cue text with
   // only the lines matching the requested language, '' when nothing survives
+
+  /**
+   * SAMI (.smi) 解析：韩文字幕的主流格式。
+   * `<SYNC Start=ms>` 开启一条字幕，文本到下一个 SYNC 为止；只有 `&nbsp;` 的块表示关闭字幕。
+   */
+  static parseSami(content: string): SubtitleCue[] {
+    const cues: SubtitleCue[] = [];
+    const tagRe = /<sync\b[^>]*?\bstart\s*=\s*"?(\d+)"?[^>]*>/gi;
+    const tagAt: number[] = [];
+    const starts: number[] = [];
+    const bodyAt: number[] = [];
+    let m = tagRe.exec(content);
+    while (m !== null) {
+      tagAt.push(m.index);
+      starts.push(parseInt(m[1], 10));
+      bodyAt.push(tagRe.lastIndex);
+      m = tagRe.exec(content);
+    }
+    for (let i = 0; i < starts.length; i++) {
+      const text = SubtitleEngine.cleanSamiText(content.substring(bodyAt[i], i + 1 < starts.length ? tagAt[i + 1] : content.length));
+      if (!text) continue;
+      const start = starts[i];
+      const end = i + 1 < starts.length ? Math.max(starts[i + 1], start + 400) : start + 4000;
+      cues.push({
+        index: cues.length + 1,
+        startMs: start,
+        endMs: end,
+        text,
+        alignment: 2,
+        colorHex: '#FFFFFF',
+        isBold: false,
+        isItalic: false,
+        layer: 0
+      });
+    }
+    return cues;
+  }
+
+  private static cleanSamiText(raw: string): string {
+    let s = raw.replace(/<br\s*\/?>/gi, '\n');
+    s = s.replace(/<[^>]*>/g, '');
+    s = s.replace(/&nbsp;/gi, ' ')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&apos;/gi, "'")
+      .replace(/&amp;/gi, '&');
+    const parts = s.split('\n');
+    const lines: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const line = parts[i].replace(/\s+/g, ' ').trim();
+      if (line) lines.push(line);
+    }
+    return lines.join('\n');
+  }
+
   static filterCueLines(text: string, mode: SubtitleLanguageMode): string {
     if (mode === 'all' || !text) return text;
     const lines = text.split('\n');

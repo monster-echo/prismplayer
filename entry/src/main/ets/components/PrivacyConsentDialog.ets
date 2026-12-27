@@ -15,20 +15,10 @@ export struct PrivacyConsentDialog {
 
       Column({ space: 16 }) {
         Row({ space: 10 }) {
-          Column() {
-            Text('P')
-              .fontSize(18)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(Color.White)
-          }
-          .width(36)
-          .height(36)
-          .borderRadius(10)
-          .linearGradient({
-            angle: 135,
-            colors: [[$r('app.color.accent_blue'), 0], ['#7C5CFF', 1]]
-          })
-          .justifyContent(FlexAlign.Center)
+          Image($r('app.media.ic_brand_prism'))
+            .width(38)
+            .height(38)
+            .borderRadius(10)
 
           Column({ space: 2 }) {
             Text('欢迎使用棱镜播放器 PrismPlayer')
@@ -50,12 +40,12 @@ export struct PrivacyConsentDialog {
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
 
-          Text('1. 不内置任何影视源；你主动选择的视频、音乐与相册内容只在本机读取，不会上传。')
+          Text('1. 应用不内置片源，不上传你的影音文件。')
             .fontSize(13)
             .lineHeight(20)
             .fontColor($r('app.color.text_secondary'))
 
-          Text('2. 网络仅在你配置片源、刮削海报或搜索字幕时使用。')
+          Text('2. 网络影库缺少海报时，会自动向 TMDB、Apple iTunes、维基百科或 TVmaze 查询片名，跳过本机和隐藏内容。')
             .fontSize(13)
             .lineHeight(20)
             .fontColor($r('app.color.text_secondary'))

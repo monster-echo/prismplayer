@@ -213,7 +213,7 @@ std::vector<TrackInfo> NativePlayerEngine::GetTracks() {
 
     if (getCount && getFmt) {
         uint32_t count = getCount(player_);
-        for (uint32_t i = 0; i < count && i < 64; ++i) {
+        for (uint32_t i = 0; i < count; ++i) {
             OH_AVFormat* fmt = getFmt(player_, i);
             if (!fmt) continue;
             TrackInfo info;
@@ -239,7 +239,7 @@ std::vector<TrackInfo> NativePlayerEngine::GetTracks() {
             OH_AVFormat_Destroy(fmt);
         }
     } else if (getDesc) {
-        for (uint32_t i = 0; i < 16; ++i) {
+        for (uint32_t i = 0; i < 1024; ++i) {
             OH_AVFormat* fmt = getDesc(player_, i);
             if (!fmt) break;
             TrackInfo info;

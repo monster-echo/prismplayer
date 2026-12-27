@@ -18,7 +18,10 @@ export class SubtitleStore {
       throw new Error('字幕内容为空');
     }
     const dir = SubtitleStore.dir(filesDir);
-    fs.mkdirSync(dir, true);
+    // mkdirSync 在目录已存在时会抛 EEXIST（即便传了 recursion），必须自己判存在。
+    if (!fs.accessSync(dir)) {
+      fs.mkdirSync(dir, true);
+    }
     const file = `sub_${SubtitleStore.hash(itemId)}.${SubtitleStore.ext(format)}`;
     const handle = fs.openSync(`${dir}/${file}`, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
     try {
@@ -37,7 +40,10 @@ export class SubtitleStore {
   }
 
   static remove(filesDir: string, file: string): void {
-    if (!filesDir || !file) return;
+    if (!filesDir || !file || !/^sub_[a-zA-Z0-9_]+\.[a-z]+$/.test(file)) return;
+    if (file.endsWith('.idx')) {
+      try { fs.unlinkSync(SubtitleStore.dir(filesDir) + '/' + file.slice(0, -4) + '.sub'); } catch (_e) {}
+    }
     try {
       fs.unlinkSync(`${SubtitleStore.dir(filesDir)}/${file}`);
     } catch (_e) {
@@ -67,11 +73,12 @@ export class SubtitleStore {
 
   private static ext(format: string): string {
     const f = (format || '').toLowerCase();
-    return f === 'ass' || f === 'ssa' || f === 'vtt' ? f : 'srt';
+    if (f === 'ass' || f === 'ssa' || f === 'vtt' || f === 'smi') return f;
+    return 'srt';
   }
 
   /** 条目 id 里可能有 `/`、`:` 甚至中文，用 32 位滚动哈希换一个安全文件名。 */
-  private static hash(value: string): string {
+  static hash(value: string): string {
     let acc = 5381;
     for (let i = 0; i < value.length; i++) {
       acc = (acc * 31 + value.charCodeAt(i)) % 4294967296;

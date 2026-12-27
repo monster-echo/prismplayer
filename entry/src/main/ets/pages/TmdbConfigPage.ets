@@ -46,14 +46,15 @@ struct TmdbConfigPage {
       vaultPinCipher: s.vaultPinCipher || ''
     };
     await this.store.updateSettings(next);
-    this.statusText = 'TMDB 刮削配置已保存';
+    this.statusText = '海报设置已保存';
+    this.store.repairPosters('', '', true).catch(() => {});
   }
 
   build() {
     Column() {
       NavHeaderBar({
-        title: 'TMDB 海报墙刮削',
-        subtitle: 'NFO 本地优先 + 在线精准海报/简介补全',
+        title: '海报与影片信息',
+        subtitle: '优先使用同目录海报和 NFO 信息',
         onBack: () => this.getUIContext().getRouter().back()
       })
 
@@ -63,36 +64,19 @@ struct TmdbConfigPage {
 
             Scroll() {
               Column({ space: 18 }) {
-                Row({ space: 12 }) {
-                  Image($r('app.media.ic_tmdb_clapboard')).width(34).height(34)
-                  Column({ space: 3 }) {
-                    Text('智能双路元数据引擎').fontSize(16).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
-                    Text('优先读取同目录 .nfo 与本地字幕，留空 Key 也可依据文件名生成精美影库墙')
-                    .fontSize(12)
-                    .lineHeight(18)
-                    .fontColor($r('app.color.text_secondary'))
-                  }
-                  .layoutWeight(1)
-                  .alignItems(HorizontalAlign.Start)
-                }
-                .width('100%')
-                .padding(16)
-                .borderRadius(14)
-                .backgroundColor('#1A8B5CF6')
-                .border({ width: 0.8, color: '#38A78BFA' })
-
                 Column({ space: 12 }) {
-                  Text('TMDB v3 API Key（个人免费申请）')
+                  Text('TMDB API Key（选填）')
                   .fontSize(13)
                   .fontWeight(FontWeight.Bold)
                   .fontColor($r('app.color.text_secondary'))
 
-                  TextInput({ text: this.tmdbKey, placeholder: '输入 TMDB v3 API Key（留空仅启用本地 NFO/文件名解析）' })
+                  TextInput({ text: this.tmdbKey, placeholder: '填写后优先使用 TMDB' })
                   .height(44)
                   .fontSize(14)
                   .fontColor($r('app.color.text_primary'))
                   .backgroundColor($r('app.color.bg_secondary'))
                   .borderRadius(10)
+                  .type(InputType.Password)
                   .onChange((v: string) => { this.tmdbKey = v; })
 
                   Text('API 接口地址 / 自建反代镜像')
@@ -142,6 +126,15 @@ struct TmdbConfigPage {
                 .backgroundColor($r('app.color.bg_elevated'))
                 .border({ width: 0.8, color: $r('app.color.border_subtle') })
                 .alignItems(HorizontalAlign.Start)
+
+                Row({ space: 8 }) {
+                  Text(this.store.posterStatus || '只补缺失海报，保留手动匹配结果')
+                    .fontSize(12).lineHeight(18).fontColor($r('app.color.text_secondary')).layoutWeight(1)
+                  Button(this.store.repairingPosters ? '匹配中' : '补全海报')
+                    .fontSize(13).height(38).borderRadius(10)
+                    .enabled(!this.store.repairingPosters && !this.store.isScanning)
+                    .onClick(() => { this.store.repairPosters('', '', true); })
+                }.width('100%')
               }
               .padding({ left: 18, right: 18, top: 14, bottom: 32 })
               .width('100%')

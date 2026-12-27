@@ -453,7 +453,8 @@ export class S3Client {
       const blk = contentBlocks[i];
       const key = S3Client.extractXmlTag(blk, 'Key');
       if (!key || key === currentPrefix || key.endsWith('/')) continue;
-      const size = parseInt(S3Client.extractXmlTag(blk, 'Size') || '0', 10) || 0;
+      const sizeText = S3Client.extractXmlTag(blk, 'Size') || '';
+      const size = parseInt(sizeText, 10) || 0;
       const modified = S3Client.extractXmlTag(blk, 'LastModified');
       const slash = key.lastIndexOf('/');
       const name = slash >= 0 ? key.substring(slash + 1) : key;
@@ -463,6 +464,7 @@ export class S3Client {
         fullUrl: `s3:///${key.replace(/^\/+/, '')}`,
         isDirectory: false,
         size,
+        sizeKnown: /^\d+$/.test(sizeText.trim()),
         lastModified: modified,
         contentType: 'application/octet-stream',
         isVideo: Formatters.isVideoFile(name),

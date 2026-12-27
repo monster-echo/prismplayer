@@ -24,7 +24,14 @@ export class LocalStorageUsage {
 
     const info = new LocalStorageUsageInfo();
     info.appBytes = filesBytes + cacheBytes;
-    info.cacheBytes = cacheBytes;
+    // The range proxy keeps reusable blocks in filesDir, already counted in appBytes.
+    // The index remains after ClearAll, so only include the removable payload.
+    let mediaBytes = 0;
+    try {
+      const data = fs.lstatSync(context.filesDir + '/media_cache/media_cache.dat');
+      if (data.isFile() && !data.isSymbolicLink()) mediaBytes = data.size;
+    } catch (_e) { /* No disk cache yet. */ }
+    info.cacheBytes = cacheBytes + mediaBytes;
     try {
       info.freeBytes = statfs.getFreeSizeSync(context.filesDir);
       info.totalBytes = statfs.getTotalSizeSync(context.filesDir);

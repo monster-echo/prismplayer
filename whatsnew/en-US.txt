@@ -1,4 +1,5 @@
-1.0.12
-
-· Raised the remaining 9fp labels to 10fp
-· More reliable source removal confirmation
+Version 1.0.13
+- Browse movies, TV shows and Continue Watching in a redesigned library. Network libraries fill in missing posters and keep favorites and manual matches after rescans.
+- Improved NAS playback, software decoding and seeking. Added system casting.
+- Better embedded and external subtitles, bitmap tracks, two-point sync and A-B repeat.
+- Transfer files over Wi-Fi from a browser, discover LAN devices and connect WebDAV drives. The free tier now supports two network sources.

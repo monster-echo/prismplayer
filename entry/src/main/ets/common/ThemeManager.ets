@@ -106,6 +106,10 @@ export class ThemeManager {
     }
   }
 
+  static getMainWindow(): window.Window | null {
+    return ThemeManager.mainWindow;
+  }
+
   /**
    * 播放页沉浸：窗口背景与系统栏内容色钉黑，退出后按当前主题恢复。
    * 解决浅色主题下播放页顶部状态栏/底部导航条区域透出浅色窗口底的问题。

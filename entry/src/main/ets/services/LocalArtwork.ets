@@ -85,10 +85,10 @@ export class LocalArtwork {
     if (!context || !entry) return '';
     const dir = `${context.cacheDir}/artwork`;
     const ext = LocalArtwork.extOf(entry.name) || 'jpg';
-    const file = `${dir}/${LocalArtwork.hash(source.id + entry.path)}.${ext}`;
+    const file = `${dir}/${LocalArtwork.hash(source.id + entry.path + ':' + entry.size + ':' + entry.lastModified)}.${ext}`;
 
     try {
-      if (fs.accessSync(file)) return `file://${file}`;
+      if (fs.accessSync(file) && fs.statSync(file).size > 0) return `file://${file}`;
     } catch (_e) {
       // 尚未缓存
     }
@@ -109,7 +109,12 @@ export class LocalArtwork {
 
     try {
       const bytes: ArrayBuffer = await RemoteSourceClient.fetchImageBytes(entry.fullUrl, source);
-      if (!bytes || bytes.byteLength === 0) return '';
+      if (!bytes || bytes.byteLength < 12 || bytes.byteLength > 16 * 1024 * 1024) return '';
+      const head = new Uint8Array(bytes, 0, 12);
+      const jpeg = head[0] === 255 && head[1] === 216 && head[2] === 255;
+      const png = head[0] === 137 && head[1] === 80 && head[2] === 78 && head[3] === 71;
+      const webp = head[0] === 82 && head[1] === 73 && head[8] === 87 && head[9] === 69;
+      if (!jpeg && !png && !webp) return '';
 
       if (!fs.accessSync(dir)) {
         fs.mkdirSync(dir, true);

@@ -9,14 +9,14 @@ export class AppConstants {
   static readonly DEFAULT_TMDB_HOST: string = 'https://api.themoviedb.org/3';
   static readonly DEFAULT_TMDB_IMAGE_BASE: string = 'https://image.tmdb.org/t/p/w500';
   static readonly DEFAULT_CACHE_MB: number = 64;
-  static readonly FREE_MAX_SOURCES: number = 1;
+  static readonly FREE_MAX_SOURCES: number = 2;
   static readonly FREE_MAX_LIBRARY_ITEMS: number = 999999;
 
   static readonly VIDEO_EXTENSIONS: string[] = [
     '.mp4', '.mkv', '.mov', '.ts', '.m2ts', '.avi', '.flv', '.webm', '.m4v', '.rmvb', '.mpg', '.mpeg'
   ];
   static readonly SUBTITLE_EXTENSIONS: string[] = [
-    '.ass', '.ssa', '.srt', '.vtt'
+    '.ass', '.ssa', '.srt', '.vtt', '.smi', '.sami', '.sup'
   ];
   /** 音乐曲目：系统 AVPlayer 原生支持的无损 / 有损格式，SMB 与网盘目录同样适用。 */
   static readonly AUDIO_EXTENSIONS: string[] = [
@@ -26,7 +26,7 @@ export class AppConstants {
   /** 本机存储片源的固定 ID：历史版本导入的条目都挂着这个 sourceId，不能改。 */
   static readonly LOCAL_SOURCE_ID: string = 'local_device';
   static readonly LOCAL_SOURCE_NAME: string = '本机存储';
-  static readonly PLAYBACK_RATES: number[] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+  static readonly PLAYBACK_RATES: number[] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
   /**
    * 可交给系统播放器（OH_AVPlayer）硬解的封装白名单。

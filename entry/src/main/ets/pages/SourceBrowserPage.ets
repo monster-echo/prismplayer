@@ -15,7 +15,7 @@ import { PatternPad } from '../components/PatternPad';
 import { AppStore } from '../services/AppStore';
 import { RemoteSourceClient } from '../services/RemoteSourceClient';
 
-type BrowserFilter = 'all' | 'video' | 'subtitle';
+type BrowserFilter = 'media' | 'all' | 'video' | 'subtitle';
 
 interface BreadcrumbSegment {
   label: string;
@@ -32,7 +32,7 @@ struct SourceBrowserPage {
   @Local entries: RemoteFileEntry[] = [];
   @Local loading: boolean = false;
   @Local errorText: string = '';
-  @Local filterMode: BrowserFilter = 'all';
+  @Local filterMode: BrowserFilter = 'media';
   @Local pendingHideEntry: RemoteFileEntry | null = null;
   @Local pendingPattern: string = '';
   @Local pinError: string = '';
@@ -114,6 +114,9 @@ struct SourceBrowserPage {
     const visible = srcId
       ? this.entries.filter(e => !this.store.shouldConcealPath(srcId, e.path))
       : this.entries;
+    if (this.filterMode === 'media') {
+      return visible.filter(e => e.isDirectory || e.isVideo || !!e.isAudio);
+    }
     if (this.filterMode === 'video') {
       return visible.filter(e => e.isDirectory || e.isVideo);
     }
@@ -161,16 +164,8 @@ struct SourceBrowserPage {
   }
 
   private findSiblingSubtitleUrl(videoEntry: RemoteFileEntry): string {
-    const base = Formatters.stripExtension(videoEntry.name).toLowerCase();
-    for (let i = 0; i < this.entries.length; i++) {
-      const e = this.entries[i];
-      if (!e.isSubtitle) continue;
-      const subBase = Formatters.stripExtension(e.name).toLowerCase();
-      if (subBase === base || subBase.startsWith(base)) {
-        return e.fullUrl;
-      }
-    }
-    return '';
+    const tracks = Formatters.matchSidecarSubtitles(this.entries, videoEntry.name);
+    return tracks.length > 0 ? tracks[0].url : '';
   }
 
   private async openOrPlayEntry(entry: RemoteFileEntry, directPlay: boolean): Promise<void> {
@@ -229,7 +224,7 @@ struct SourceBrowserPage {
       .fontSize(12)
       .fontWeight(this.filterMode === mode ? FontWeight.Bold : FontWeight.Normal)
       .fontColor(this.filterMode === mode ? Color.White : $r('app.color.text_secondary'))
-      .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+      .padding({ left: 8, right: 8, top: 8, bottom: 8 })
       .borderRadius(14)
       .backgroundColor(this.filterMode === mode ? $r('app.color.accent_blue') : $r('app.color.bg_elevated'))
       .border({ width: 0.7, color: this.filterMode === mode ? $r('app.color.accent_blue') : $r('app.color.border_subtle') })
@@ -314,9 +309,10 @@ struct SourceBrowserPage {
 
               // Filter + Quick Close to Sources Row
               Row({ space: 8 }) {
-                this.filterPill('全部', 'all')
+                this.filterPill('影音', 'media')
                 this.filterPill('视频', 'video')
                 this.filterPill('字幕', 'subtitle')
+                this.filterPill('全部', 'all')
                 Blank()
                 Text(`${this.getFilteredEntries().length} 项`)
                 .fontSize(11)
@@ -390,9 +386,13 @@ struct SourceBrowserPage {
               } else if (this.getFilteredEntries().length === 0) {
                 Column({ space: 10 }) {
                   Image($r('app.media.ic_file_folder')).width(44).height(44)
-                  Text('当前目录无可匹配条目')
-                  .fontSize(14)
-                  .fontColor($r('app.color.text_secondary'))
+                  Text(this.filterMode === 'all' ? '当前目录为空' : '当前目录没有符合筛选条件的文件')
+                    .fontSize(14).fontColor($r('app.color.text_secondary'))
+                  if (this.filterMode !== 'all') {
+                    Button('查看全部文件').fontSize(14).height(40)
+                      .backgroundColor($r('app.color.accent_blue')).fontColor(Color.White)
+                      .onClick(() => { this.filterMode = 'all'; })
+                  }
                 }
                 .width('100%')
                 .padding({ top: 64 })

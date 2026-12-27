@@ -2,8 +2,20 @@
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
+#ifdef __OHOS__
 #include <hilog/log.h>
+#undef LOG_TAG
+#define LOG_TAG "PrismStreamProxy"
+#else
+#define LOG_APP 0
+#define OH_LOG_INFO(...) ((void)0)
+#define OH_LOG_WARN(...) ((void)0)
+#define OH_LOG_ERROR(...) ((void)0)
+#define OH_LOG_DEBUG(...) ((void)0)
+#endif
 #include <netdb.h>
+#include <fstream>
+#include <poll.h>
 #include <netinet/in.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -12,8 +24,9 @@
 #include <algorithm>
 #include <cctype>
 
-#undef LOG_TAG
-#define LOG_TAG "PrismStreamProxy"
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 namespace prism {
 
@@ -43,16 +56,154 @@ std::string Trim(const std::string& s) {
     return s.substr(start, end - start);
 }
 
-struct ParsedUrl {
-    std::string scheme;
-    std::string host;
-    std::string port;
-    std::string path;
-    bool valid = false;
+bool SendAll(int fd, const uint8_t* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool SendStr(int fd, const std::string& s) {
+    return SendAll(fd, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+bool ConnSendAll(int fd, TlsSocket* tls, const uint8_t* data, size_t len) {
+    if (tls) return tls->SendAll(data, len);
+    return SendAll(fd, data, len);
+}
+
+bool ConnSendStr(int fd, TlsSocket* tls, const std::string& s) {
+    return ConnSendAll(fd, tls, reinterpret_cast<const uint8_t*>(s.data()), s.size());
+}
+
+ssize_t ConnRecv(int fd, TlsSocket* tls, uint8_t* buf, size_t len) {
+    if (tls) return tls->Recv(buf, len);
+    return recv(fd, buf, len, 0);
+}
+
+int ConnectTcpSocket(const std::string& host, const std::string& port, int timeoutSec = 8) {
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        return -1;
+    }
+    int sock = -1;
+    for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock < 0) continue;
+        struct timeval tv{timeoutSec, 0};
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+        int nosig = 1;
+        setsockopt(sock, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+        if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) {
+            break;
+        }
+        close(sock);
+        sock = -1;
+    }
+    freeaddrinfo(res);
+    return sock;
+}
+
+enum class ChunkedState {
+    Incomplete,
+    Complete,
+    Invalid,
 };
 
-ParsedUrl ParseUrl(const std::string& url) {
-    ParsedUrl out;
+bool ParseChunkSizeHex(const std::string& token, size_t& outLen) {
+    if (token.empty()) return false;
+    uint64_t val = 0;
+    for (char ch : token) {
+        uint64_t digit = 0;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(ch - 'a' + 10);
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(ch - 'A' + 10);
+        } else {
+            return false;
+        }
+        if (val > (static_cast<uint64_t>(SIZE_MAX) - digit) / 16ULL) {
+            return false;
+        }
+        val = val * 16ULL + digit;
+    }
+    outLen = static_cast<size_t>(val);
+    return true;
+}
+
+ChunkedState CheckChunkedBody(const std::vector<uint8_t>& raw, size_t startOffset, std::vector<uint8_t>* outDecoded) {
+    if (outDecoded) outDecoded->clear();
+    if (startOffset > raw.size()) return ChunkedState::Incomplete;
+
+    size_t pos = startOffset;
+    while (pos < raw.size()) {
+        size_t lineEnd = std::string::npos;
+        if (raw.size() - pos >= 2) {
+            for (size_t i = pos; i <= raw.size() - 2; ++i) {
+                if (raw[i] == '\r' && raw[i + 1] == '\n') {
+                    lineEnd = i;
+                    break;
+                }
+            }
+        }
+        if (lineEnd == std::string::npos) return ChunkedState::Incomplete;
+
+        std::string sizeStr(reinterpret_cast<const char*>(raw.data() + pos), lineEnd - pos);
+        size_t semi = sizeStr.find(';');
+        if (semi != std::string::npos) sizeStr = sizeStr.substr(0, semi);
+        sizeStr = Trim(sizeStr);
+        size_t chunkLen = 0;
+        if (!ParseChunkSizeHex(sizeStr, chunkLen)) {
+            return ChunkedState::Invalid;
+        }
+        pos = lineEnd + 2;
+
+        if (chunkLen == 0) {
+            // Require terminating CRLF (or trailers ending in CRLFCRLF)
+            if (raw.size() - pos < 2) return ChunkedState::Incomplete;
+            if (raw[pos] == '\r' && raw[pos + 1] == '\n') {
+                return ChunkedState::Complete;
+            }
+            if (raw.size() - pos < 4) return ChunkedState::Incomplete;
+            for (size_t i = pos; i <= raw.size() - 4; ++i) {
+                if (raw[i] == '\r' && raw[i + 1] == '\n' &&
+                    raw[i + 2] == '\r' && raw[i + 3] == '\n') {
+                    return ChunkedState::Complete;
+                }
+            }
+            return ChunkedState::Incomplete;
+        }
+
+        if (chunkLen > raw.size() - pos) return ChunkedState::Incomplete;
+        if (raw.size() - pos - chunkLen < 2) return ChunkedState::Incomplete;
+        if (raw[pos + chunkLen] != '\r' || raw[pos + chunkLen + 1] != '\n') {
+            return ChunkedState::Invalid;
+        }
+        if (outDecoded) {
+            outDecoded->insert(outDecoded->end(), raw.data() + pos, raw.data() + pos + chunkLen);
+        }
+        pos += chunkLen + 2;
+    }
+    return ChunkedState::Incomplete;
+}
+
+} // namespace
+
+ParsedHttpUrl ParseHttpUrl(const std::string& url) {
+    ParsedHttpUrl out;
     size_t schemeEnd = url.find("://");
     if (schemeEnd == std::string::npos) return out;
     out.scheme = ToLower(url.substr(0, schemeEnd));
@@ -96,23 +247,63 @@ ParsedUrl ParseUrl(const std::string& url) {
     return out;
 }
 
-bool SendAll(int fd, const uint8_t* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
-        if (n <= 0) {
-            return false;
-        }
-        sent += static_cast<size_t>(n);
+std::string FormatHttpHostHeader(const std::string& scheme, const std::string& host, const std::string& port) {
+    const std::string lowerScheme = ToLower(scheme);
+    const bool isIpv6 = host.find(':') != std::string::npos;
+    std::string hostPart = isIpv6 ? ("[" + host + "]") : host;
+    const std::string defaultPort = (lowerScheme == "https") ? "443" : "80";
+    if (!port.empty() && port != defaultPort) {
+        hostPart += ":" + port;
+    }
+    return hostPart;
+}
+
+std::string ResolveHttpRedirectUrl(const std::string& baseUrl, const std::string& location) {
+    if (location.empty()) return "";
+    if (location.rfind("http://", 0) == 0 || location.rfind("https://", 0) == 0 ||
+        location.rfind("HTTP://", 0) == 0 || location.rfind("HTTPS://", 0) == 0) {
+        return location;
+    }
+    ParsedHttpUrl base = ParseHttpUrl(baseUrl);
+    if (!base.valid) return location;
+    std::string authority = FormatHttpHostHeader(base.scheme, base.host, base.port);
+    if (location.rfind("//", 0) == 0) {
+        return base.scheme + ":" + location;
+    }
+    if (location.front() == '/') {
+        return base.scheme + "://" + authority + location;
+    }
+    std::string basePath = base.path;
+    size_t fragPos = basePath.find('#');
+    if (fragPos != std::string::npos) basePath = basePath.substr(0, fragPos);
+    if (location.front() == '#') {
+        return base.scheme + "://" + authority + basePath + location;
+    }
+    size_t qPos = basePath.find('?');
+    if (qPos != std::string::npos) basePath = basePath.substr(0, qPos);
+    if (location.front() == '?') {
+        return base.scheme + "://" + authority + basePath + location;
+    }
+    size_t lastSlash = basePath.rfind('/');
+    std::string dir = (lastSlash == std::string::npos) ? "/" : basePath.substr(0, lastSlash + 1);
+    return base.scheme + "://" + authority + dir + location;
+}
+
+bool ShouldInjectDouyinReferer(const std::string& url) {
+    std::string lower = ToLower(url);
+    return lower.find("snssdk.com") != std::string::npos ||
+           lower.find("douyin") != std::string::npos ||
+           lower.find("zjcdn.com") != std::string::npos ||
+           lower.find("amemv.com") != std::string::npos;
+}
+
+bool DecodeChunkedBody(const std::vector<uint8_t>& raw, std::vector<uint8_t>& out) {
+    if (CheckChunkedBody(raw, 0, &out) != ChunkedState::Complete) {
+        out.clear();
+        return false;
     }
     return true;
 }
-
-bool SendStr(int fd, const std::string& s) {
-    return SendAll(fd, reinterpret_cast<const uint8_t*>(s.data()), s.size());
-}
-
-} // namespace
 
 StreamRangeProxy& StreamRangeProxy::Instance() {
     static StreamRangeProxy instance;
@@ -192,6 +383,7 @@ void StreamRangeProxy::ClearDiskCache() {
 }
 
 void StreamRangeProxy::Stop() {
+    StopCast();
     if (!running_.exchange(false)) {
         return;
     }
@@ -210,6 +402,7 @@ void StreamRangeProxy::Stop() {
         std::vector<std::shared_ptr<HttpConn>> all;
         {
             std::lock_guard<std::mutex> lock(httpConnMutex_);
+            activeHttpStreams_.clear();
             for (auto& item : httpConns_) all.push_back(item.second);
             httpConns_.clear();
         }
@@ -232,6 +425,10 @@ std::string StreamRangeProxy::RegisterStream(const std::string& streamId, const 
         StreamStats st;
         st.resolvedUrl = config.url;
         stats_[streamId] = st;
+    }
+    {
+        std::lock_guard<std::mutex> lock(httpConnMutex_);
+        activeHttpStreams_.insert(streamId);
     }
     // 磁盘键 = streamId + 去 query 的 URL，重启后 Key 不变，缓存可复用；
     // URL 换文件则 Key 变化，旧块自然失效而不会被误用。
@@ -264,6 +461,15 @@ std::string StreamRangeProxy::RegisterStream(const std::string& streamId, const 
 }
 
 void StreamRangeProxy::UnregisterStream(const std::string& streamId) {
+    if (!streamId.empty()) StopCast(streamId);
+    {
+        std::lock_guard<std::mutex> lock(prefetchMutex_);
+        auto pit = prefetchPlans_.find(streamId);
+        if (pit != prefetchPlans_.end()) {
+            if (pit->second) pit->second->cancelled.store(true);
+            prefetchPlans_.erase(pit);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(streamMutex_);
         streams_.erase(streamId);
@@ -290,6 +496,7 @@ void StreamRangeProxy::UnregisterStream(const std::string& streamId) {
     std::vector<std::shared_ptr<HttpConn>> closingHttp;
     {
         std::lock_guard<std::mutex> lock(httpConnMutex_);
+        activeHttpStreams_.erase(streamId);
         const std::string prefix = streamId + "|";
         for (auto it = httpConns_.begin(); it != httpConns_.end();) {
             if (it->first.rfind(prefix, 0) == 0) {
@@ -304,6 +511,9 @@ void StreamRangeProxy::UnregisterStream(const std::string& streamId) {
         int fd = c ? c->rawFd.load() : -1;
         if (fd >= 0) shutdown(fd, SHUT_RDWR);
     }
+    for (const auto& s : closingSmb) {
+        if (s && s->session) s->session->ShutdownSocket();
+    }
     // 把阻塞的 socket/SMB 析构与内存缓存回收放到后台线程，避免退出播放页时卡住 UI 主线程。
     std::thread([this, streamId, closingHttp = std::move(closingHttp), closingSmb = std::move(closingSmb)]() mutable {
         for (auto& c : closingHttp) CloseHttpConn(c);
@@ -313,48 +523,179 @@ void StreamRangeProxy::UnregisterStream(const std::string& streamId) {
     }).detach();
 }
 
-StreamStats StreamRangeProxy::GetStats(const std::string& streamId, int64_t fromByte) {
-    std::lock_guard<std::mutex> lock(streamMutex_);
-    auto it = stats_.find(streamId);
-    if (it != stats_.end()) {
-        StreamStats s = it->second;
-        {
-            std::lock_guard<std::mutex> clock(cacheMutex_);
-            s.cachedBytes = static_cast<int64_t>(currentCacheBytes_);
-        }
-        if (diskCache_) {
-            s.diskBytes = diskCache_->StreamBytes(DiskKeyFor(streamId));
-            s.diskCacheBytes = diskCache_->UsedBytes();
-        }
-        const int64_t readPos = (fromByte >= 0 && fromByte < s.totalSize) ? fromByte : s.lastReadPos;
-        if (s.totalSize > 0 && readPos >= 0 && readPos < s.totalSize) {
-            int64_t block = readPos / kBlockSize;
-            if (!HasCachedBlock(streamId, block)) {
-                s.bufferedAheadBytes = 0;
-                s.bufferedStartBytes = readPos;
-                s.bufferedEndBytes = readPos;
-            } else {
-                int64_t firstBlock = block;
-                while (firstBlock > 0 && HasCachedBlock(streamId, firstBlock - 1)) {
-                    --firstBlock;
-                }
-                int64_t lastBlock = block;
-                const int64_t maxBlocks = (s.totalSize - block * kBlockSize + kBlockSize - 1) / kBlockSize;
-                for (int64_t i = 1; i < maxBlocks; ++i) {
-                    if (!HasCachedBlock(streamId, block + i)) break;
-                    lastBlock = block + i;
-                }
-                s.bufferedStartBytes = firstBlock * kBlockSize;
-                s.bufferedEndBytes = std::min(s.totalSize, (lastBlock + 1) * kBlockSize);
-                s.bufferedAheadBytes = std::max<int64_t>(0, s.bufferedEndBytes - readPos);
+void StreamRangeProxy::ResetConnections(const std::string& streamId) {
+    {
+        std::lock_guard<std::mutex> lock(prefetchMutex_);
+        if (streamId.empty()) {
+            for (auto& item : prefetchPlans_) {
+                if (item.second) item.second->cancelled.store(true);
+            }
+            prefetchPlans_.clear();
+        } else {
+            auto pit = prefetchPlans_.find(streamId);
+            if (pit != prefetchPlans_.end()) {
+                if (pit->second) pit->second->cancelled.store(true);
+                prefetchPlans_.erase(pit);
             }
         }
-        return s;
     }
-    return StreamStats{};
+
+    std::vector<std::shared_ptr<SmbOpenHandle>> closingSmb;
+    {
+        std::lock_guard<std::mutex> slock(smbMapMutex_);
+        if (streamId.empty()) {
+            for (auto& item : smbHandles_) {
+                closingSmb.push_back(std::move(item.second));
+            }
+            smbHandles_.clear();
+        } else {
+            auto exact = smbHandles_.find(streamId);
+            if (exact != smbHandles_.end()) {
+                closingSmb.push_back(std::move(exact->second));
+                smbHandles_.erase(exact);
+            }
+            const std::string prefix = streamId + "|";
+            for (auto it = smbHandles_.begin(); it != smbHandles_.end();) {
+                if (it->first.rfind(prefix, 0) == 0) {
+                    closingSmb.push_back(std::move(it->second));
+                    it = smbHandles_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    std::vector<std::shared_ptr<HttpConn>> closingHttp;
+    {
+        std::lock_guard<std::mutex> lock(httpConnMutex_);
+        if (streamId.empty()) {
+            for (auto& item : httpConns_) {
+                closingHttp.push_back(std::move(item.second));
+            }
+            httpConns_.clear();
+        } else {
+            const std::string prefix = streamId + "|";
+            for (auto it = httpConns_.begin(); it != httpConns_.end();) {
+                if (it->first.rfind(prefix, 0) == 0) {
+                    closingHttp.push_back(std::move(it->second));
+                    it = httpConns_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
+    for (const auto& c : closingHttp) {
+        int fd = c ? c->rawFd.load() : -1;
+        if (fd >= 0) shutdown(fd, SHUT_RDWR);
+    }
+    for (const auto& s : closingSmb) {
+        if (s && s->session) s->session->ShutdownSocket();
+    }
+
+    if (!closingHttp.empty() || !closingSmb.empty()) {
+        std::thread([this, closingHttp = std::move(closingHttp), closingSmb = std::move(closingSmb)]() mutable {
+            for (auto& c : closingHttp) CloseHttpConn(c);
+            closingHttp.clear();
+            closingSmb.clear();
+        }).detach();
+    }
+}
+
+bool StreamRangeProxy::ReadCachedBytes(const std::string& streamId, int64_t offset, size_t len,
+                                       uint8_t* out, size_t& bytesRead, int64_t& totalSizeOut) {
+    bytesRead = 0;
+    totalSizeOut = -1;
+    int64_t totalSize = -1;
+    {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        auto sit = stats_.find(streamId);
+        if (sit == stats_.end() || sit->second.totalSize <= 0) {
+            return false;
+        }
+        totalSize = sit->second.totalSize;
+    }
+    totalSizeOut = totalSize;
+    if (offset < 0 || offset >= totalSize) {
+        return false;
+    }
+    if (len == 0) {
+        return true;
+    }
+
+    const size_t wantTotal = static_cast<size_t>(std::min<int64_t>(
+        static_cast<int64_t>(len), totalSize - offset));
+    size_t copied = 0;
+    while (copied < wantTotal) {
+        int64_t pos = offset + static_cast<int64_t>(copied);
+        int64_t blockIdx = pos / kBlockSize;
+        size_t inBlockOff = static_cast<size_t>(pos % kBlockSize);
+        std::vector<uint8_t> blockData;
+        if (!GetCachedBlock(streamId, blockIdx, blockData) || inBlockOff >= blockData.size()) {
+            bytesRead = copied;
+            return false;
+        }
+        size_t avail = blockData.size() - inBlockOff;
+        size_t take = std::min(avail, wantTotal - copied);
+        if (out != nullptr && take > 0) {
+            std::memcpy(out + copied, blockData.data() + inBlockOff, take);
+        }
+        copied += take;
+    }
+    bytesRead = copied;
+    return true;
+}
+
+StreamStats StreamRangeProxy::GetStats(const std::string& streamId, int64_t fromByte) {
+    StreamStats s;
+    {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        auto it = stats_.find(streamId);
+        if (it == stats_.end()) return s;
+        s = it->second;
+    }
+    // Do not block upstream reads behind a scan of hundreds of cache slots.
+    {
+        std::lock_guard<std::mutex> clock(cacheMutex_);
+        s.cachedBytes = static_cast<int64_t>(currentCacheBytes_);
+    }
+    if (diskCache_) {
+        s.diskBytes = diskCache_->StreamBytes(DiskKeyFor(streamId));
+        s.diskCacheBytes = diskCache_->UsedBytes();
+    }
+    const int64_t readPos = (fromByte >= 0 && fromByte < s.totalSize) ? fromByte : s.lastReadPos;
+    if (s.totalSize > 0 && readPos >= 0 && readPos < s.totalSize) {
+        int64_t block = readPos / kBlockSize;
+        if (!HasCachedBlock(streamId, block)) {
+            s.bufferedAheadBytes = 0;
+            s.bufferedStartBytes = readPos;
+            s.bufferedEndBytes = readPos;
+        } else {
+            int64_t firstBlock = block;
+            while (firstBlock > 0 && HasCachedBlock(streamId, firstBlock - 1)) {
+                --firstBlock;
+            }
+            int64_t lastBlock = block;
+            const int64_t maxBlocks = (s.totalSize - block * kBlockSize + kBlockSize - 1) / kBlockSize;
+            for (int64_t i = 1; i < maxBlocks; ++i) {
+                if (!HasCachedBlock(streamId, block + i)) break;
+                lastBlock = block + i;
+            }
+            s.bufferedStartBytes = firstBlock * kBlockSize;
+            s.bufferedEndBytes = std::min(s.totalSize, (lastBlock + 1) * kBlockSize);
+            s.bufferedAheadBytes = std::max<int64_t>(0, s.bufferedEndBytes - readPos);
+        }
+    }
+    return s;
 }
 
 StreamRangeProxy::HttpConn::~HttpConn() {
+    if (tls) {
+        tls->Close();
+        tls.reset();
+    }
     rawFd.store(-1);
     if (fd >= 0) {
         close(fd);
@@ -363,15 +704,34 @@ StreamRangeProxy::HttpConn::~HttpConn() {
 }
 
 std::shared_ptr<StreamRangeProxy::HttpConn> StreamRangeProxy::GetHttpConn(const std::string& key) {
+    size_t sep = key.find('|');
+    std::string streamId = (sep == std::string::npos) ? key : key.substr(0, sep);
     std::lock_guard<std::mutex> lock(httpConnMutex_);
+    if (activeHttpStreams_.find(streamId) == activeHttpStreams_.end()) {
+        return nullptr;
+    }
     std::shared_ptr<HttpConn>& slot = httpConns_[key];
     if (!slot) slot = std::make_shared<HttpConn>();
     return slot;
 }
 
+bool StreamRangeProxy::IsHttpStreamActive(const std::string& streamId) {
+    std::lock_guard<std::mutex> lock(httpConnMutex_);
+    return activeHttpStreams_.find(streamId) != activeHttpStreams_.end();
+}
+
+size_t StreamRangeProxy::ActiveHttpConnCount() {
+    std::lock_guard<std::mutex> lock(httpConnMutex_);
+    return httpConns_.size();
+}
+
 void StreamRangeProxy::CloseHttpConn(const std::shared_ptr<HttpConn>& conn) {
     if (!conn) return;
     std::lock_guard<std::mutex> lock(conn->opMutex);
+    if (conn->tls) {
+        conn->tls->Close();
+        conn->tls.reset();
+    }
     conn->rawFd.store(-1);
     if (conn->fd >= 0) {
         close(conn->fd);
@@ -403,11 +763,12 @@ bool StreamRangeProxy::IsStreamActive(const std::string& streamId) {
 
 void StreamRangeProxy::PrefetchAhead(const std::string& streamId, const StreamConfig& config,
                                      int64_t startBlock, int count, int64_t totalSize) {
-    if (!running_.load() || count <= 0 || totalSize <= 0) return;
+    if (!running_.load() || count <= 0 || totalSize <= 0 || !IsStreamActive(streamId)) return;
     int64_t budgetBytes = 0;
     if (diskCache_) {
-        // 单流上限 1.5GB；预取目标取其 9/10（约 1.35GB，65.7Mbps 约 164s），尽量空间换时间
-        budgetBytes = diskCache_->PerStreamBytes() * 9 / 10;
+        // Keep a rolling lead. Filling 1.35 GiB as fast as possible competes
+        // with 4K software decoding and wastes reads on seeks and quick exits.
+        budgetBytes = std::min<int64_t>(192LL * kBlockSize, diskCache_->PerStreamBytes() * 9 / 10);
     } else {
         std::lock_guard<std::mutex> clock(cacheMutex_);
         budgetBytes = static_cast<int64_t>(maxCacheBytes_) * 3 / 4;
@@ -421,54 +782,56 @@ void StreamRangeProxy::PrefetchAhead(const std::string& streamId, const StreamCo
         count = targetBlocks;
     }
     constexpr int kPrefetchConns = 4;
-    const int64_t planStart = startBlock;
-    const int64_t planEnd = startBlock + count;
+    const int64_t maxFileBlock = (totalSize + kBlockSize - 1) / kBlockSize;
+    const int64_t planStart = std::max<int64_t>(0, startBlock);
+    const int64_t planEnd = std::min<int64_t>(maxFileBlock, planStart + count);
+    if (planStart >= planEnd) return;
+
+    std::shared_ptr<PrefetchPlan> plan;
     {
         std::lock_guard<std::mutex> lock(prefetchMutex_);
-        auto activeIt = prefetchActive_.find(streamId);
-        if (activeIt != prefetchActive_.end()) {
-            // 顺序播放时 startBlock 在旧计划内，不打断；seek 跳出计划才改锚点，
-            // 旧 worker 在下一块前自行退出，避免继续给旧位置拉几百 MB。
-            auto anchorIt = prefetchAnchor_.find(streamId);
-            auto endIt = prefetchEnd_.find(streamId);
-            if (anchorIt == prefetchAnchor_.end() || endIt == prefetchEnd_.end() ||
-                planStart < anchorIt->second - 4 || planStart > endIt->second + 4) {
-                prefetchAnchor_[streamId] = planStart;
-                prefetchEnd_[streamId] = planEnd;
+        auto it = prefetchPlans_.find(streamId);
+        if (it != prefetchPlans_.end() && it->second && !it->second->cancelled.load() &&
+            it->second->activeWorkers.load() > 0) {
+            auto& cur = it->second;
+            const int64_t curEnd = cur->endBlock.load();
+            if (planStart >= cur->anchorBlock - 4 && planStart <= curEnd + 4) {
+                // 顺序播放仍在当前窗口内：向前滑动扩展终点，不打断在途预取
+                if (planEnd > curEnd) {
+                    cur->endBlock.store(planEnd);
+                }
+                return;
             }
-            return;
+            // 快进/回退跳出旧窗口：立刻取消旧代次并启动新代次，不干等旧线程退出
+            cur->cancelled.store(true);
         }
-        prefetchAnchor_[streamId] = planStart;
-        prefetchEnd_[streamId] = planEnd;
-        // 4 条 keep-alive 预取连接；槽 0..3 固定，避免并发冲突。
-        prefetchActive_[streamId] = kPrefetchConns;
+        plan = std::make_shared<PrefetchPlan>();
+        plan->generation = ++prefetchGenSeq_;
+        plan->anchorBlock = planStart;
+        plan->endBlock.store(planEnd);
+        plan->nextBlock.store(planStart);
+        plan->activeWorkers.store(kPrefetchConns);
+        prefetchPlans_[streamId] = plan;
     }
+
     StreamConfig cfg = config;
     const bool isSmb = !config.smbHost.empty() || config.url.rfind("smb://", 0) == 0 ||
                        config.url.rfind("SMB://", 0) == 0;
-    // SMB READ 有 300~600ms 固定开销；预取一次读 2MB，命中 2 个缓存块，
-    // 避免每 1MB 发一次 READ。HTTP 仍按 1MB。
+    // SMB READ 有 300~600ms 固定开销；预取一次读 2MB，命中 2 个缓存块。HTTP 仍按 1MB。
     const int group = isSmb ? 2 : 1;
-    const int perSlot = (count + kPrefetchConns - 1) / kPrefetchConns;
     for (int slot = 0; slot < kPrefetchConns; ++slot) {
-        std::thread([this, streamId, cfg, startBlock, count, totalSize, slot, perSlot, group]() {
+        std::thread([this, streamId, cfg, totalSize, slot, group, plan]() {
             try {
-                // 每槽取一段连续块：4 段并行填充，段内顺序取，避免交错取块造成空洞，
-                // 播放读点前方就能连成一大段缓冲（进度条白条）。
-                const int begin = slot * perSlot;
-                const int end = std::min(count, begin + perSlot);
-                for (int i = begin; i < end; i += group) {
-                    if (!running_.load() || !IsStreamActive(streamId)) break;
-                    const int groupN = std::min(group, end - i);
-                    int64_t blockIdx = startBlock + i;
-                    {
-                        std::lock_guard<std::mutex> lock(prefetchMutex_);
-                        auto anchorIt = prefetchAnchor_.find(streamId);
-                        if (anchorIt == prefetchAnchor_.end() ||
-                            blockIdx < anchorIt->second - 2 || blockIdx > anchorIt->second + count + 2) {
-                            break;
-                        }
-                    }
+                // 4 条连接共享递增游标，从播放点紧前方顺序齐头并进拉取，
+                // 避免静态分段把 75% 带宽浪费在几百 MB 之后。
+                while (running_.load() && !plan->cancelled.load() && IsStreamActive(streamId)) {
+                    const int64_t endLimit = plan->endBlock.load();
+                    const int64_t blockIdx = plan->nextBlock.fetch_add(group);
+                    if (blockIdx >= endLimit) break;
+                    int64_t blockStart = blockIdx * kBlockSize;
+                    if (blockStart >= totalSize) break;
+                    const int groupN = static_cast<int>(std::min<int64_t>(group, endLimit - blockIdx));
+
                     bool allCached = true;
                     for (int g = 0; g < groupN; ++g) {
                         if (!HasCachedBlock(streamId, blockIdx + g)) {
@@ -477,15 +840,16 @@ void StreamRangeProxy::PrefetchAhead(const std::string& streamId, const StreamCo
                         }
                     }
                     if (allCached) continue;
-                    int64_t blockStart = blockIdx * kBlockSize;
-                    if (blockStart >= totalSize) break;
+
                     int64_t blockEnd = std::min((blockIdx + groupN) * kBlockSize - 1, totalSize - 1);
                     UpstreamChunkResult fetched;
                     for (int attempt = 0; attempt < 3; ++attempt) {
+                        if (!running_.load() || plan->cancelled.load() || !IsStreamActive(streamId)) break;
                         fetched = FetchUpstreamRange(streamId, cfg, blockStart, blockEnd, false, slot);
                         if ((fetched.statusCode == 200 || fetched.statusCode == 206) && !fetched.data.empty()) {
                             break;
                         }
+                        if (plan->cancelled.load()) break;
                         std::this_thread::sleep_for(std::chrono::milliseconds(200));
                     }
                     if ((fetched.statusCode == 200 || fetched.statusCode == 206) && !fetched.data.empty()) {
@@ -510,13 +874,11 @@ void StreamRangeProxy::PrefetchAhead(const std::string& streamId, const StreamCo
             } catch (...) {
                 // Prefetch is best-effort; never affect playback.
             }
-            std::lock_guard<std::mutex> lock(prefetchMutex_);
-            auto it = prefetchActive_.find(streamId);
-            if (it != prefetchActive_.end()) {
-                if (--it->second <= 0) {
-                    prefetchActive_.erase(it);
-                    prefetchAnchor_.erase(streamId);
-                    prefetchEnd_.erase(streamId);
+            if (plan->activeWorkers.fetch_sub(1) <= 1) {
+                std::lock_guard<std::mutex> lock(prefetchMutex_);
+                auto it = prefetchPlans_.find(streamId);
+                if (it != prefetchPlans_.end() && it->second.get() == plan.get()) {
+                    prefetchPlans_.erase(it);
                 }
             }
         }).detach();
@@ -610,10 +972,110 @@ void StreamRangeProxy::AcceptLoop() {
     }
 }
 
-void StreamRangeProxy::HandleClient(int clientFd) {
+// Keep the ordinary /stream/ listener on loopback. A cast route gets a
+// separate, short-lived listener and exactly one opaque, read-only resource.
+static bool IsCastAddress(in_addr address) {
+    const uint32_t ip = ntohl(address.s_addr);
+#ifndef __OHOS__
+    if (ip == INADDR_LOOPBACK) return true; // Host loopback integration suite.
+#endif
+    return (ip >> 24) == 10 || (ip >> 20) == 0xac1 || (ip >> 16) == 0xc0a8;
+}
+
+static constexpr int64_t kCastLeaseMs = 90000;
+
+std::string StreamRangeProxy::StartCast(const std::string& streamId, const std::string& address) {
+    std::lock_guard<std::mutex> guard(castMutex_);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    if (!running_.load() || streamId.empty() || !IsStreamActive(streamId) ||
+        inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1 || !IsCastAddress(addr.sin_addr)) return {};
+    auto ticket = std::make_shared<CastTicket>();
+    ticket->streamId = streamId;
+    unsigned char bytes[24];
+    std::ifstream random("/dev/urandom", std::ios::binary);
+    if (!random.read(reinterpret_cast<char*>(bytes), sizeof(bytes))) return {};
+    static constexpr char kHex[] = "0123456789abcdef";
+    ticket->path = "/play/";
+    for (const auto b : bytes) {
+        ticket->path += kHex[b >> 4];
+        ticket->path += kHex[b & 15];
+    }
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return {};
+    socklen_t size = sizeof(addr);
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &size) != 0 || listen(fd, 6) != 0) {
+        close(fd);
+        return {};
+    }
+    CloseCastLocked();
+    ticket->listener = fd;
+    ticket->deadline = NowMs() + kCastLeaseMs;
+    cast_ = ticket;
+    castThread_ = std::thread(&StreamRangeProxy::AcceptCast, this, ticket);
+    return "http://" + address + ":" + std::to_string(ntohs(addr.sin_port)) + ticket->path;
+}
+
+bool StreamRangeProxy::RenewCast(const std::string& streamId) {
+    std::lock_guard<std::mutex> guard(castMutex_);
+    if (!cast_ || cast_->streamId != streamId || cast_->deadline.load() <= NowMs()) return false;
+    cast_->deadline = NowMs() + kCastLeaseMs;
+    return true;
+}
+
+void StreamRangeProxy::StopCast(const std::string& streamId) {
+    std::lock_guard<std::mutex> guard(castMutex_);
+    if (cast_ && (streamId.empty() || streamId == cast_->streamId)) CloseCastLocked();
+}
+
+void StreamRangeProxy::CloseCastLocked() {
+    if (!cast_) return;
+    cast_->deadline = 0;
+    {
+        std::lock_guard<std::mutex> lock(cast_->mutex);
+        if (cast_->listener >= 0) shutdown(cast_->listener, SHUT_RDWR);
+    }
+    if (castThread_.joinable()) castThread_.join();
+    cast_.reset();
+}
+
+void StreamRangeProxy::AcceptCast(const std::shared_ptr<CastTicket>& ticket) {
+    pollfd pfd{ticket->listener, POLLIN, 0};
+    while (ticket->deadline.load() > NowMs()) {
+        int ready = poll(&pfd, 1, 150);
+        if (ready < 0 && errno == EINTR) continue;
+        if (ready < 0 || (ready > 0 && !(pfd.revents & POLLIN))) break;
+        if (ready == 0) continue;
+        sockaddr_in peer{};
+        socklen_t length = sizeof(peer);
+        int client = accept(pfd.fd, reinterpret_cast<sockaddr*>(&peer), &length);
+        if (client < 0) continue;
+        std::lock_guard<std::mutex> lock(ticket->mutex);
+        if (ticket->clients.size() >= 6 || !IsCastAddress(peer.sin_addr) || ticket->deadline.load() <= NowMs()) {
+            close(client);
+            continue;
+        }
+        ticket->clients.insert(client);
+        std::thread([this, client, ticket]() {
+            HandleClient(client, ticket);
+            std::lock_guard<std::mutex> lock(ticket->mutex);
+            ticket->clients.erase(client);
+            close(client);
+        }).detach();
+    }
+    std::lock_guard<std::mutex> lock(ticket->mutex);
+    ticket->deadline = 0;
+    close(ticket->listener);
+    ticket->listener = -1;
+    for (int client : ticket->clients) shutdown(client, SHUT_RDWR);
+}
+
+void StreamRangeProxy::HandleClient(int clientFd, const std::shared_ptr<CastTicket>& ticket) {
     struct timeval tv{10, 0};
     setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
+    if (ticket) setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     std::string reqBuf;
     reqBuf.reserve(2048);
     char tmp[1024];
@@ -632,12 +1094,23 @@ void StreamRangeProxy::HandleClient(int clientFd) {
     }
 
     const std::string prefix = "/stream/";
+    if (ticket) {
+        if (ticket->deadline.load() <= NowMs() || target != ticket->path ||
+            (method != "GET" && method != "HEAD") || reqBuf.find("\r\n\r\n") == std::string::npos) {
+            SendStr(clientFd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        target = prefix + ticket->streamId;
+    }
     if (target.rfind(prefix, 0) != 0) {
         SendStr(clientFd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
     std::string streamId = target.substr(prefix.size());
     size_t qpos = streamId.find('?');
+    // A caption reader shares the film's block cache. Its header/index seeks
+    // must never replace the video read cursor or restart the 192 MiB preload.
+    const bool captionRead = qpos != std::string::npos && streamId.substr(qpos) == "?prism=caption";
     if (qpos != std::string::npos) streamId = streamId.substr(0, qpos);
 
     StreamConfig config;
@@ -650,29 +1123,48 @@ void StreamRangeProxy::HandleClient(int clientFd) {
             return;
         }
         config = it->second;
-        existingStats = stats_[streamId];
+        auto sit = stats_.find(streamId);
+        if (sit != stats_.end()) {
+            existingStats = sit->second;
+        }
     }
 
     int64_t reqStart = 0;
     int64_t reqEnd = -1;
     bool hasRange = false;
     std::string line;
+    int64_t suffixLength = -1;
     std::getline(iss, line);
     while (std::getline(iss, line)) {
+        if (line.empty() || line == "\r") break;
         std::string lower = ToLower(line);
         if (lower.rfind("range:", 0) == 0) {
             std::string val = Trim(line.substr(6));
             if (val.rfind("bytes=", 0) == 0) {
+                if (ticket && hasRange) {
+                    SendStr(clientFd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
                 hasRange = true;
                 std::string spec = val.substr(6);
                 size_t dash = spec.find('-');
+                if (ticket && (dash == std::string::npos || spec == "-" ||
+                    spec.find_first_not_of("0123456789-") != std::string::npos ||
+                    spec.find('-', dash + 1) != std::string::npos)) {
+                    SendStr(clientFd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                    return;
+                }
                 if (dash != std::string::npos) {
                     std::string s1 = Trim(spec.substr(0, dash));
                     std::string s2 = Trim(spec.substr(dash + 1));
                     try {
                         if (!s1.empty()) reqStart = std::stoll(s1);
-                        if (!s2.empty()) reqEnd = std::stoll(s2);
-                    } catch (...) {}
+                        if (s1.empty() && !s2.empty()) suffixLength = std::stoll(s2);
+                        else if (!s2.empty()) reqEnd = std::stoll(s2);
+                    } catch (...) {
+                        SendStr(clientFd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
                 }
             }
         }
@@ -701,8 +1193,9 @@ void StreamRangeProxy::HandleClient(int clientFd) {
             }
         }
         std::ostringstream hdr;
-        hdr << "HTTP/1.1 200 OK\r\n"
-            << "Accept-Ranges: bytes\r\n"
+        if (ticket) hdr << "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\ntransferMode.dlna.org: Streaming\r\n";
+        else hdr << "HTTP/1.1 200 OK\r\n";
+        hdr << "Accept-Ranges: bytes\r\n"
             << "Content-Type: " << contentType << "\r\n";
         if (totalSize > 0) hdr << "Content-Length: " << totalSize << "\r\n";
         hdr << "Connection: close\r\n\r\n";
@@ -741,7 +1234,8 @@ void StreamRangeProxy::HandleClient(int clientFd) {
     }
 
     if (reqStart < 0) reqStart = 0;
-    if (reqStart >= totalSize) {
+    if (suffixLength >= 0) reqStart = std::max<int64_t>(0, totalSize - suffixLength);
+    if (reqStart >= totalSize || (reqEnd >= 0 && reqEnd < reqStart)) {
         SendStr(clientFd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" +
                 std::to_string(totalSize) + "\r\nConnection: close\r\n\r\n");
         return;
@@ -751,7 +1245,7 @@ void StreamRangeProxy::HandleClient(int clientFd) {
     }
 
     int64_t contentLen = reqEnd - reqStart + 1;
-    {
+    if (!captionRead) {
         std::lock_guard<std::mutex> lock(streamMutex_);
         auto sit = stats_.find(streamId);
         if (sit != stats_.end()) sit->second.lastReadPos = reqStart;
@@ -763,6 +1257,7 @@ void StreamRangeProxy::HandleClient(int clientFd) {
     } else {
         respHdr << "HTTP/1.1 200 OK\r\n";
     }
+    if (ticket) respHdr << "Cache-Control: no-store\r\ntransferMode.dlna.org: Streaming\r\n";
     respHdr << "Accept-Ranges: bytes\r\n"
             << "Content-Type: " << contentType << "\r\n"
             << "Content-Length: " << contentLen << "\r\n"
@@ -772,7 +1267,7 @@ void StreamRangeProxy::HandleClient(int clientFd) {
     }
 
     int64_t cursor = reqStart;
-    while (cursor <= reqEnd && running_.load()) {
+    while (cursor <= reqEnd && running_.load() && (!ticket || ticket->deadline.load() > NowMs())) {
         int64_t blockIdx = cursor / kBlockSize;
         int64_t blockOffset = cursor % kBlockSize;
         int64_t blockStart = blockIdx * kBlockSize;
@@ -782,9 +1277,10 @@ void StreamRangeProxy::HandleClient(int clientFd) {
         bool hit = GetCachedBlock(streamId, blockIdx, blockData);
         if (hit) {
             std::lock_guard<std::mutex> lock(streamMutex_);
-            stats_[streamId].cacheHits++;
+            auto sit = stats_.find(streamId);
+            if (sit != stats_.end()) sit->second.cacheHits++;
         } else {
-            if (!headOnly) {
+            if (!headOnly && !captionRead) {
                 // 边下边吐：HTTP body 一收到就转发给播放器，同时攒满 1MB 落盘/入 RAM
                 int streamResult = StreamHttpBlockToClient(streamId, config, blockIdx, blockStart,
                                                            blockEnd, clientFd, reqEnd, cursor, totalSize);
@@ -795,19 +1291,22 @@ void StreamRangeProxy::HandleClient(int clientFd) {
                     break; // 已经吐过部分数据，不能重试整块
                 }
             }
-            UpstreamChunkResult fetched = FetchUpstreamRange(streamId, config, blockStart, blockEnd, false);
+            UpstreamChunkResult fetched = FetchUpstreamRange(streamId, config, blockStart, blockEnd, false, captionRead ? 5 : -1);
             if (fetched.statusCode == 0 || fetched.statusCode >= 400 || fetched.data.empty()) {
                 break;
             }
             {
                 std::lock_guard<std::mutex> lock(streamMutex_);
-                stats_[streamId].cacheMisses++;
-                stats_[streamId].upstreamBytes += static_cast<int64_t>(fetched.data.size());
+                auto sit = stats_.find(streamId);
+                if (sit != stats_.end()) {
+                    sit->second.cacheMisses++;
+                    sit->second.upstreamBytes += static_cast<int64_t>(fetched.data.size());
+                }
             }
             blockData = fetched.data;
             PutCachedBlock(streamId, blockIdx, std::move(fetched.data));
             // VLC 式读前：提前取后续块，Plex/QNAP 抖动时播放器仍有缓存可吃
-            if (!headOnly) {
+            if (!headOnly && !captionRead) {
                 PrefetchAhead(streamId, config, blockIdx + 1, 128, totalSize);
             }
         }
@@ -821,13 +1320,17 @@ void StreamRangeProxy::HandleClient(int clientFd) {
             break;
         }
         cursor += toSend;
-        {
+        if (!captionRead) {
             std::lock_guard<std::mutex> lock(streamMutex_);
-            stats_[streamId].bytesServed += toSend;
+            auto sit = stats_.find(streamId);
+            if (sit != stats_.end()) {
+                sit->second.bytesServed += toSend;
+                sit->second.lastReadPos = cursor;
+            }
         }
         // 关键：每送出一块都尝试补窗（不只是 miss 时）。
         // 否则一次 533MB 预取会被播放器吃到 2s，才因下一次 miss 重新启动。
-        if (!headOnly) {
+        if (!headOnly && !captionRead) {
             PrefetchAhead(streamId, config, blockIdx + 1, 128, totalSize);
         }
     }
@@ -862,15 +1365,16 @@ UpstreamChunkResult StreamRangeProxy::FetchUpstreamRange(
         }
     }
 
-    ParsedUrl parsed = ParseUrl(targetUrl);
+    ParsedHttpUrl parsed = ParseHttpUrl(targetUrl);
     if (!parsed.valid) {
         return UpstreamChunkResult{};
     }
 
     UpstreamChunkResult res;
-    if (parsed.scheme == "http") {
-        res = FetchHttpSocket(streamId, targetUrl, authHeader, config.userAgent, rangeStart, rangeEnd, headOnly, config.allowInsecureTls, 0, prefetchSlot);
-    } else {
+    if (parsed.scheme == "http" || (parsed.scheme == "https" && TlsSocket::IsAvailable())) {
+        res = FetchHttpSocket(streamId, targetUrl, authHeader, config.userAgent, config.referer,
+                              rangeStart, rangeEnd, headOnly, config.allowInsecureTls, 0, prefetchSlot);
+    } else if (parsed.scheme == "https") {
         res = FetchViaHttpsBridge(targetUrl, authHeader, headOnly ? 0 : rangeStart, headOnly ? -2 : rangeEnd, config.allowInsecureTls);
     }
 
@@ -878,21 +1382,28 @@ UpstreamChunkResult StreamRangeProxy::FetchUpstreamRange(
     if ((res.statusCode == 401 || res.statusCode == 403 || res.statusCode == 404) && targetUrl != config.url) {
         {
             std::lock_guard<std::mutex> lock(streamMutex_);
-            stats_[streamId].resolvedUrl = config.url;
-            stats_[streamId].resolvedAtMs = 0;
+            auto sit = stats_.find(streamId);
+            if (sit != stats_.end()) {
+                sit->second.resolvedUrl = config.url;
+                sit->second.resolvedAtMs = 0;
+            }
         }
-        ParsedUrl orig = ParseUrl(config.url);
-        if (orig.scheme == "http") {
-            res = FetchHttpSocket(streamId, config.url, config.authHeader, config.userAgent, rangeStart, rangeEnd, headOnly, config.allowInsecureTls, 0, prefetchSlot);
-        } else {
+        ParsedHttpUrl orig = ParseHttpUrl(config.url);
+        if (orig.scheme == "http" || (orig.scheme == "https" && TlsSocket::IsAvailable())) {
+            res = FetchHttpSocket(streamId, config.url, config.authHeader, config.userAgent, config.referer,
+                                  rangeStart, rangeEnd, headOnly, config.allowInsecureTls, 0, prefetchSlot);
+        } else if (orig.scheme == "https") {
             res = FetchViaHttpsBridge(config.url, config.authHeader, headOnly ? 0 : rangeStart, headOnly ? -2 : rangeEnd, config.allowInsecureTls);
         }
     }
 
     if (!res.redirectUrl.empty() && config.cacheAlist302) {
         std::lock_guard<std::mutex> lock(streamMutex_);
-        stats_[streamId].resolvedUrl = res.redirectUrl;
-        stats_[streamId].resolvedAtMs = NowMs();
+        auto sit = stats_.find(streamId);
+        if (sit != stats_.end()) {
+            sit->second.resolvedUrl = res.redirectUrl;
+            sit->second.resolvedAtMs = NowMs();
+        }
     }
     return res;
 }
@@ -902,6 +1413,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
     const std::string& url,
     const std::string& authHeader,
     const std::string& userAgent,
+    const std::string& referer,
     int64_t rangeStart,
     int64_t rangeEnd,
     bool headOnly,
@@ -912,10 +1424,14 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
     if (redirectDepth > 5) return out;
     const int64_t fetchStartMs = NowMs();
 
-    ParsedUrl p = ParseUrl(url);
+    ParsedHttpUrl p = ParseHttpUrl(url);
     if (!p.valid) return out;
-    if (p.scheme == "https") {
+    const bool useTls = (p.scheme == "https");
+    if (useTls && !TlsSocket::IsAvailable()) {
         return FetchViaHttpsBridge(url, authHeader, headOnly ? 0 : rangeStart, headOnly ? -2 : rangeEnd, allowInsecureTls);
+    }
+    if (p.scheme != "http" && !useTls) {
+        return out;
     }
 
     const bool rangeRequested = !headOnly && rangeStart >= 0 && rangeEnd >= rangeStart;
@@ -926,38 +1442,20 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
     if (!headOnly) {
         const std::string key = streamId + (prefetchSlot >= 0
             ? "|p" + std::to_string(prefetchSlot) + "|"
-            : "|m|") + p.host + ":" + p.port;
+            : "|m|") + p.scheme + ":" + p.host + ":" + p.port + (allowInsecureTls ? ":1" : ":0");
         conn = GetHttpConn(key);
-        if (conn) connLock = std::unique_lock<std::mutex>(conn->opMutex);
+        if (!conn) {
+            return out;
+        }
+        connLock = std::unique_lock<std::mutex>(conn->opMutex);
     }
-
-    auto connectTcp = [&]() -> int {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res = nullptr;
-        if (getaddrinfo(p.host.c_str(), p.port.c_str(), &hints, &res) != 0 || !res) {
-            return -1;
-        }
-        int sock = -1;
-        for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-            sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (sock < 0) continue;
-            struct timeval tv{8, 0};
-            setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(sock, rp->ai_addr, rp->ai_addrlen) == 0) {
-                break;
-            }
-            close(sock);
-            sock = -1;
-        }
-        freeaddrinfo(res);
-        return sock;
-    };
 
     auto closeConn = [&]() {
         if (conn) {
+            if (conn->tls) {
+                conn->tls->Close();
+                conn->tls.reset();
+            }
             conn->rawFd.store(-1);
             if (conn->fd >= 0) {
                 close(conn->fd);
@@ -967,35 +1465,87 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
     };
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!IsHttpStreamActive(streamId)) {
+            if (conn) closeConn();
+            out = UpstreamChunkResult{};
+            return out;
+        }
         out = UpstreamChunkResult{};
         int64_t connectStart = NowMs();
         int64_t connectedAt = 0;
         int64_t sendDoneAt = 0;
         int64_t headerDoneAt = 0;
         int sock = -1;
+        std::unique_ptr<TlsSocket> localTls;
+        TlsSocket* activeTls = nullptr;
+
         if (conn) {
+            if (conn->fd >= 0 && useTls && (!conn->tls || !conn->tls->IsConnected())) {
+                closeConn();
+            }
             if (conn->fd < 0) {
-                conn->fd = connectTcp();
+                int newFd = ConnectTcpSocket(p.host, p.port, 8);
+                if (newFd >= 0 && useTls) {
+                    auto tls = std::make_unique<TlsSocket>();
+                    std::string tlsErr;
+                    if (!tls->Attach(newFd, p.host, allowInsecureTls, tlsErr)) {
+                        OH_LOG_WARN(LOG_APP, "TLS attach failed host=%{public}s err=%{public}s",
+                                    p.host.c_str(), tlsErr.c_str());
+                        close(newFd);
+                        newFd = -1;
+                    } else {
+                        conn->tls = std::move(tls);
+                    }
+                }
+                conn->fd = newFd;
                 conn->rawFd.store(conn->fd);
             }
             sock = conn->fd;
+            activeTls = useTls ? conn->tls.get() : nullptr;
         } else {
-            sock = connectTcp();
+            sock = ConnectTcpSocket(p.host, p.port, 8);
+            if (sock >= 0 && useTls) {
+                localTls = std::make_unique<TlsSocket>();
+                std::string tlsErr;
+                if (!localTls->Attach(sock, p.host, allowInsecureTls, tlsErr)) {
+                    OH_LOG_WARN(LOG_APP, "TLS head attach failed host=%{public}s err=%{public}s",
+                                p.host.c_str(), tlsErr.c_str());
+                    localTls.reset();
+                    close(sock);
+                    sock = -1;
+                } else {
+                    activeTls = localTls.get();
+                }
+            }
         }
         connectedAt = NowMs();
         if (sock < 0) {
-            if (conn) {
-                conn->rawFd.store(-1);
-                conn->fd = -1;
-            }
+            if (conn) closeConn();
             continue;
         }
 
+        auto closeOneOff = [&]() {
+            if (conn) {
+                closeConn();
+            } else {
+                if (localTls) {
+                    localTls->Close();
+                    localTls.reset();
+                }
+                close(sock);
+            }
+        };
+
         std::ostringstream req;
         req << (headOnly ? "HEAD " : "GET ") << p.path << " HTTP/1.1\r\n"
-            << "Host: " << p.host;
-        if (p.port != "80") req << ":" << p.port;
-        req << "\r\nUser-Agent: " << userAgent << "\r\n";
+            << "Host: " << FormatHttpHostHeader(p.scheme, p.host, p.port)
+            << "\r\nUser-Agent: " << userAgent << "\r\n";
+        std::string effectiveReferer = !referer.empty()
+            ? referer
+            : (ShouldInjectDouyinReferer(url) ? std::string("https://www.douyin.com/") : std::string());
+        if (!effectiveReferer.empty()) {
+            req << "Referer: " << effectiveReferer << "\r\n";
+        }
         if (!authHeader.empty()) {
             req << "Authorization: " << authHeader << "\r\n";
         }
@@ -1005,8 +1555,8 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         // VLC 式：同一路流复用一条 TCP；断开时在下一轮重连。
         req << (conn ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
 
-        if (!SendStr(sock, req.str())) {
-            if (conn) closeConn(); else close(sock);
+        if (!ConnSendStr(sock, activeTls, req.str())) {
+            closeOneOff();
             continue;
         }
         sendDoneAt = NowMs();
@@ -1016,7 +1566,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         uint8_t buf[16384];
         ssize_t headerEnd = -1;
         while (headerEnd < 0) {
-            ssize_t n = recv(sock, buf, sizeof(buf), 0);
+            ssize_t n = ConnRecv(sock, activeTls, buf, sizeof(buf));
             if (n <= 0) break;
             raw.insert(raw.end(), buf, buf + n);
             std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
@@ -1027,7 +1577,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         }
         headerDoneAt = NowMs();
         if (headerEnd < 0) {
-            if (conn) closeConn(); else close(sock);
+            closeOneOff();
             continue;
         }
 
@@ -1073,11 +1623,13 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
 
         if ((out.statusCode == 301 || out.statusCode == 302 || out.statusCode == 307 || out.statusCode == 308) &&
             !location.empty()) {
-            if (conn) closeConn(); else close(sock);
+            std::string resolvedLoc = ResolveHttpRedirectUrl(url, location);
+            closeOneOff();
             if (connLock.owns_lock()) connLock.unlock();
-            UpstreamChunkResult redir = FetchHttpSocket(streamId, location, "", userAgent, rangeStart, rangeEnd,
-                                                       headOnly, allowInsecureTls, redirectDepth + 1, prefetchSlot);
-            if (redir.redirectUrl.empty()) redir.redirectUrl = location;
+            UpstreamChunkResult redir = FetchHttpSocket(streamId, resolvedLoc, "", userAgent, referer,
+                                                        rangeStart, rangeEnd, headOnly, allowInsecureTls,
+                                                        redirectDepth + 1, prefetchSlot);
+            if (redir.redirectUrl.empty()) redir.redirectUrl = resolvedLoc;
             return redir;
         }
 
@@ -1085,7 +1637,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
             if (out.totalSize <= 0 && out.statusCode == 200 && contentLen > 0) {
                 out.totalSize = contentLen;
             }
-            close(sock);
+            closeOneOff();
             return out;
         }
 
@@ -1096,7 +1648,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         // 服务器忽略 Range 直接回 200 时不要吞整部电影；若从 0 起播则只收当前块长度。
         const bool capped200 = (rangeRequested && out.statusCode == 200 && contentLen > wantLen);
         if (capped200 && rangeStart > 0) {
-            if (conn) closeConn(); else close(sock);
+            closeOneOff();
             out.totalSize = contentLen;
             OH_LOG_WARN(LOG_APP, "server ignored Range url=%{public}s len=%{public}lld",
                         p.host.c_str(), static_cast<long long>(contentLen));
@@ -1107,25 +1659,34 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         bool reusable = (conn != nullptr) && !serverClose && !capped200;
         if (capped200) {
             while (static_cast<int64_t>(body.size()) < wantLen) {
-                ssize_t n = recv(sock, buf, sizeof(buf), 0);
+                ssize_t n = ConnRecv(sock, activeTls, buf, sizeof(buf));
                 if (n <= 0) break;
                 body.insert(body.end(), buf, buf + n);
             }
         } else if (chunked) {
-            while (true) {
-                ssize_t n = recv(sock, buf, sizeof(buf), 0);
+            while (CheckChunkedBody(body, 0, nullptr) == ChunkedState::Incomplete) {
+                ssize_t n = ConnRecv(sock, activeTls, buf, sizeof(buf));
                 if (n <= 0) break;
                 body.insert(body.end(), buf, buf + n);
             }
-            reusable = false;
+            std::vector<uint8_t> decoded;
+            if (DecodeChunkedBody(body, decoded)) {
+                body = std::move(decoded);
+            } else {
+                reusable = false;
+                closeOneOff();
+                out.data.clear();
+                out.statusCode = 0;
+                continue;
+            }
         } else if (contentLen >= 0) {
             while (static_cast<int64_t>(body.size()) < contentLen) {
-                ssize_t n = recv(sock, buf, sizeof(buf), 0);
+                ssize_t n = ConnRecv(sock, activeTls, buf, sizeof(buf));
                 if (n <= 0) break;
                 body.insert(body.end(), buf, buf + n);
             }
             if (static_cast<int64_t>(body.size()) < contentLen) {
-                if (conn) closeConn(); else close(sock);
+                closeOneOff();
                 continue;
             }
             if (static_cast<int64_t>(body.size()) > contentLen) {
@@ -1135,7 +1696,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
         } else {
             // 无 Content-Length：只能读到 EOF，连接不可复用
             while (true) {
-                ssize_t n = recv(sock, buf, sizeof(buf), 0);
+                ssize_t n = ConnRecv(sock, activeTls, buf, sizeof(buf));
                 if (n <= 0) break;
                 body.insert(body.end(), buf, buf + n);
             }
@@ -1150,17 +1711,22 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpSocket(
             reusable = false;
         }
 
+        if (reusable && !IsHttpStreamActive(streamId)) {
+            reusable = false;
+        }
         if (reusable) {
             if (conn) conn->lastUsedMs = NowMs();
-        } else if (conn) {
-            closeConn();
         } else {
-            close(sock);
+            closeOneOff();
         }
 
         out.data = std::move(body);
         const int64_t bodyDoneAt = NowMs();
         const int64_t tookMs = bodyDoneAt - fetchStartMs;
+        (void)connectStart;
+        (void)connectedAt;
+        (void)sendDoneAt;
+        (void)headerDoneAt;
         if (tookMs > 1000) {
             OH_LOG_WARN(LOG_APP,
                 "slow http range %{public}lld-%{public}lld status=%{public}d body=%{public}zu total=%{public}lld "
@@ -1184,61 +1750,75 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpStream(
     const std::string& url,
     const std::string& authHeader,
     const std::string& userAgent,
+    const std::string& referer,
+    bool allowInsecureTls,
     int64_t rangeStart,
     int64_t rangeEnd,
     const StreamDataCallback& onData) {
     UpstreamChunkResult out;
     if (!onData) return out;
-    ParsedUrl p = ParseUrl(url);
-    if (!p.valid || p.scheme != "http") return out;
+    ParsedHttpUrl p = ParseHttpUrl(url);
+    const bool useTls = (p.scheme == "https");
+    if (!p.valid || (p.scheme != "http" && !(useTls && TlsSocket::IsAvailable()))) {
+        return out;
+    }
 
     const bool rangeRequested = rangeStart >= 0 && rangeEnd >= rangeStart;
     const int64_t wantLen = rangeRequested ? (rangeEnd - rangeStart + 1) : -1;
     const int64_t fetchStartMs = NowMs();
 
-    auto conn = GetHttpConn(streamId + "|s|" + p.host + ":" + p.port);
+    auto conn = GetHttpConn(streamId + "|s|" + p.scheme + ":" + p.host + ":" + p.port +
+                            (allowInsecureTls ? ":1" : ":0"));
+    if (!conn) {
+        return out;
+    }
     std::unique_lock<std::mutex> connLock(conn->opMutex);
     auto closeStreamConn = [&]() {
+        if (conn->tls) {
+            conn->tls->Close();
+            conn->tls.reset();
+        }
         conn->rawFd.store(-1);
         if (conn->fd >= 0) {
             close(conn->fd);
             conn->fd = -1;
         }
     };
+    if (conn->fd >= 0 && useTls && (!conn->tls || !conn->tls->IsConnected())) {
+        closeStreamConn();
+    }
     if (conn->fd < 0) {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* res = nullptr;
-        if (getaddrinfo(p.host.c_str(), p.port.c_str(), &hints, &res) != 0 || !res) {
-            return out;
-        }
-        for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
-            int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (fd < 0) continue;
-            struct timeval tv{8, 0};
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
-                conn->fd = fd;
-                conn->rawFd.store(fd);
-                break;
+        int newFd = ConnectTcpSocket(p.host, p.port, 8);
+        if (newFd >= 0 && useTls) {
+            auto tls = std::make_unique<TlsSocket>();
+            std::string tlsErr;
+            if (!tls->Attach(newFd, p.host, allowInsecureTls, tlsErr)) {
+                OH_LOG_WARN(LOG_APP, "TLS stream attach failed host=%{public}s err=%{public}s",
+                            p.host.c_str(), tlsErr.c_str());
+                close(newFd);
+                newFd = -1;
+            } else {
+                conn->tls = std::move(tls);
             }
-            close(fd);
         }
-        freeaddrinfo(res);
+        conn->fd = newFd;
+        conn->rawFd.store(newFd);
     }
     if (conn->fd < 0) return out;
+    TlsSocket* activeTls = useTls ? conn->tls.get() : nullptr;
 
     std::ostringstream req;
     req << "GET " << p.path << " HTTP/1.1\r\n"
-        << "Host: " << p.host;
-    if (p.port != "80") req << ":" << p.port;
-    req << "\r\nUser-Agent: " << userAgent << "\r\n";
+        << "Host: " << FormatHttpHostHeader(p.scheme, p.host, p.port)
+        << "\r\nUser-Agent: " << userAgent << "\r\n";
+    std::string effectiveReferer = !referer.empty()
+        ? referer
+        : (ShouldInjectDouyinReferer(url) ? std::string("https://www.douyin.com/") : std::string());
+    if (!effectiveReferer.empty()) req << "Referer: " << effectiveReferer << "\r\n";
     if (!authHeader.empty()) req << "Authorization: " << authHeader << "\r\n";
     if (rangeRequested) req << "Range: bytes=" << rangeStart << "-" << rangeEnd << "\r\n";
     req << "Connection: keep-alive\r\n\r\n";
-    if (!SendStr(conn->fd, req.str())) {
+    if (!ConnSendStr(conn->fd, activeTls, req.str())) {
         closeStreamConn();
         return out;
     }
@@ -1248,7 +1828,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpStream(
     uint8_t buf[16384];
     ssize_t headerEnd = -1;
     while (headerEnd < 0) {
-        ssize_t n = recv(conn->fd, buf, sizeof(buf), 0);
+        ssize_t n = ConnRecv(conn->fd, activeTls, buf, sizeof(buf));
         if (n <= 0) break;
         raw.insert(raw.end(), buf, buf + n);
         std::string s(reinterpret_cast<const char*>(raw.data()), raw.size());
@@ -1302,7 +1882,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpStream(
     if ((out.statusCode == 301 || out.statusCode == 302 || out.statusCode == 307 || out.statusCode == 308) &&
         !location.empty()) {
         closeStreamConn();
-        out.redirectUrl = location;
+        out.redirectUrl = ResolveHttpRedirectUrl(url, location);
         return out;
     }
     if (chunked || contentLen < 0 || (out.statusCode != 200 && out.statusCode != 206)) {
@@ -1340,7 +1920,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpStream(
         return out;
     }
     while (bodyGot < contentLen) {
-        ssize_t n = recv(conn->fd, buf, sizeof(buf), 0);
+        ssize_t n = ConnRecv(conn->fd, activeTls, buf, sizeof(buf));
         if (n <= 0) break;
         if (!feed(buf, static_cast<size_t>(n))) break;
     }
@@ -1354,7 +1934,7 @@ UpstreamChunkResult StreamRangeProxy::FetchHttpStream(
         out.statusCode = 0;
         return out;
     }
-    if (serverClose || preBody > static_cast<size_t>(contentLen)) {
+    if (serverClose || preBody > static_cast<size_t>(contentLen) || !IsHttpStreamActive(streamId)) {
         closeStreamConn();
     } else {
         conn->lastUsedMs = NowMs();
@@ -1378,8 +1958,29 @@ int StreamRangeProxy::StreamHttpBlockToClient(
     int64_t reqEnd,
     int64_t& cursor,
     int64_t totalSize) {
-    ParsedUrl p = ParseUrl(config.url);
-    if (p.scheme != "http") return 0;
+    if (!config.smbHost.empty() ||
+        config.url.rfind("smb://", 0) == 0 ||
+        config.url.rfind("SMB://", 0) == 0) {
+        return 0;
+    }
+
+    std::string targetUrl = config.url;
+    std::string authHeader = config.authHeader;
+    if (config.cacheAlist302) {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        auto sit = stats_.find(streamId);
+        if (sit != stats_.end() && !sit->second.resolvedUrl.empty() &&
+            sit->second.resolvedUrl != config.url &&
+            (NowMs() - sit->second.resolvedAtMs) < 600000) {
+            targetUrl = sit->second.resolvedUrl;
+            authHeader.clear();
+        }
+    }
+
+    ParsedHttpUrl p = ParseHttpUrl(targetUrl);
+    if (!p.valid || (p.scheme != "http" && !(p.scheme == "https" && TlsSocket::IsAvailable()))) {
+        return 0;
+    }
 
     const int64_t expected = blockEnd - blockStart + 1;
     if (expected <= 0) return 0;
@@ -1388,6 +1989,7 @@ int StreamRangeProxy::StreamHttpBlockToClient(
     bool sentAny = false;
     bool sendFailed = false;
     const int64_t streamStartMs = NowMs();
+    const int64_t initialCursor = cursor;
 
     auto cb = [&](const uint8_t* data, size_t len) -> bool {
         const size_t off = blockData.size();
@@ -1408,14 +2010,24 @@ int StreamRangeProxy::StreamHttpBlockToClient(
                             static_cast<long long>(blockIdx),
                             static_cast<long long>(NowMs() - streamStartMs));
             }
+            (void)streamStartMs;
             sentAny = true;
             cursor = sendEnd + 1;
         }
         return true;
     };
 
-    UpstreamChunkResult res = FetchHttpStream(streamId, config.url, config.authHeader, config.userAgent,
-                                             blockStart, blockEnd, cb);
+    UpstreamChunkResult res = FetchHttpStream(streamId, targetUrl, authHeader, config.userAgent,
+                                              config.referer, config.allowInsecureTls,
+                                              blockStart, blockEnd, cb);
+    if (!res.redirectUrl.empty() && config.cacheAlist302 && !sentAny) {
+        std::lock_guard<std::mutex> lock(streamMutex_);
+        auto sit = stats_.find(streamId);
+        if (sit != stats_.end()) {
+            sit->second.resolvedUrl = res.redirectUrl;
+            sit->second.resolvedAtMs = NowMs();
+        }
+    }
     const int64_t got = static_cast<int64_t>(blockData.size());
     if (got > 0) {
         std::lock_guard<std::mutex> lock(streamMutex_);
@@ -1423,6 +2035,12 @@ int StreamRangeProxy::StreamHttpBlockToClient(
         if (sit != stats_.end()) {
             sit->second.cacheMisses++;
             sit->second.upstreamBytes += got;
+            // One Range can carry the whole movie. Count only bytes forwarded,
+            // not the aligned upstream block, even on a partial client close.
+            if (cursor > initialCursor) {
+                sit->second.bytesServed += cursor - initialCursor;
+                sit->second.lastReadPos = cursor;
+            }
         }
     }
     if ((res.statusCode == 200 || res.statusCode == 206) && got == expected && !sendFailed) {
@@ -1573,6 +2191,7 @@ UpstreamChunkResult StreamRangeProxy::FetchViaSmb(
 
     out.statusCode = 206;
     const int64_t costMs = NowMs() - readBeginMs;
+    (void)costMs;
     OH_LOG_DEBUG(LOG_APP, "smb read %{public}u B in %{public}lld ms",
                  static_cast<unsigned>(out.data.size()), static_cast<long long>(costMs));
     return out;

@@ -35,7 +35,8 @@ struct SearchPage {
       return it.title.toLowerCase().includes(q) ||
         it.originalTitle.toLowerCase().includes(q) ||
         it.fileName.toLowerCase().includes(q) ||
-        it.seriesTitle.toLowerCase().includes(q);
+        it.seriesTitle.toLowerCase().includes(q) ||
+        it.qualityTag.toLowerCase().includes(q);
     });
   }
 
@@ -104,7 +105,7 @@ struct SearchPage {
               SymbolGlyph($r('sys.symbol.magnifyingglass'))
                 .fontSize(16)
                 .fontColor([$r('app.color.text_muted')])
-              TextInput({ text: this.query, placeholder: '搜索片名、原盘文件名、演员或编码...' })
+              TextInput({ text: this.query, placeholder: '搜索片名、文件名、画质或编码' })
                 .layoutWeight(1)
                 .height(38)
                 .fontSize(14)
@@ -172,13 +173,7 @@ struct SearchPage {
               ForEach(this.getResults(), (item: MediaItem) => {
                 ListItem() {
                   Row({ space: 12 }) {
-                    if (item.posterUrl) {
-                      Image(MediaArtwork.resolve(item.posterUrl))
-                        .width(58)
-                        .height(84)
-                        .objectFit(ImageFit.Cover)
-                        .borderRadius(8)
-                    } else {
+                    Stack() {
                       Column() {
                         Image($r('app.media.ic_file_video')).width(24).height(24)
                       }
@@ -193,7 +188,14 @@ struct SearchPage {
                         ]
                       })
                       .borderRadius(8)
-                    }
+                      if (item.posterUrl) {
+                        Image(MediaArtwork.resolve(item.posterUrl))
+                          .width(58)
+                          .height(84)
+                          .objectFit(ImageFit.Cover)
+                          .borderRadius(8)
+                      }
+                    }.width(58).height(84).borderRadius(8).clip(true)
 
                     Column({ space: 4 }) {
                       Text(item.title)
@@ -206,7 +208,7 @@ struct SearchPage {
                       Text(item.fileName)
                         .fontSize(11)
                         .fontColor($r('app.color.text_body_muted'))
-                        .maxLines(1)
+                        .maxLines(2)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
                       Row({ space: 6 }) {
@@ -252,7 +254,7 @@ struct SearchPage {
                   .border({ width: 0.8, color: $r('app.color.border_subtle') })
                   .onClick(() => this.openDetail(item))
                 }
-              }, (item: MediaItem) => item.id)
+              }, (item: MediaItem) => item.id + '_' + item.posterUrl + '_' + item.title)
             }
             .layoutWeight(1)
             .width('100%')

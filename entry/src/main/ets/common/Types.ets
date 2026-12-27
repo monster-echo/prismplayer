@@ -38,6 +38,7 @@ export interface SubtitleTrackOption {
   lang: string;
   url: string;
   format?: string;
+  pairedUrl?: string;
 }
 
 /**
@@ -49,7 +50,7 @@ export interface SubtitleChoice {
   label: string;
   /** 'zh' | 'en' | 'zh-en' | 'und' */
   lang: string;
-  /** 'ass' | 'ssa' | 'srt' | 'vtt' */
+  /** 'ass' | 'ssa' | 'srt' | 'vtt' | 'smi' */
   format: string;
   /** 文件名，相对 `<filesDir>/subtitles` */
   file: string;
@@ -60,7 +61,7 @@ export interface SubtitleChoice {
   source: string;
 }
 
-export type DecoderEngineMode = 'native_hw' | 'ffmpeg_sw';
+export type DecoderEngineMode = 'native_hw' | 'ffmpeg_sw' | 'unified_hw';
 
 export type AspectMode = 'fit' | 'fill' | '16:9' | '21:9' | '4:3';
 
@@ -87,10 +88,12 @@ export interface RemoteFileEntry {
   fullUrl: string;
   isDirectory: boolean;
   size: number;
+  sizeKnown?: boolean;
   lastModified: string;
   contentType: string;
   isVideo: boolean;
   isSubtitle: boolean;
+  pairedUrl?: string;
   /** 音频文件；本机片源与远端目录都可能命中，缺省视为非音频 */
   isAudio?: boolean;
   /** 图片文件（封面 / 海报），本机片源用于取专辑封面 */
@@ -124,6 +127,8 @@ export interface MediaItem {
   subtitleTracks?: SubtitleTrackOption[];
   isFavorite?: boolean;
   addedAt: number;
+  scanStamp?: string;
+  manualMetadata?: boolean;
   /** 音乐曲目：歌手 / 专辑 / 曲序（媒体标签优先，缺失时按目录与文件名推断） */
   artist?: string;
   album?: string;
@@ -155,6 +160,13 @@ export interface SeriesGroup {
   rating: number;
   tmdbId: number;
   episodes: MediaItem[];
+}
+
+/** 同一影片多版本聚合（4K / 1080p / Remux 等） */
+export interface MovieVersionGroup {
+  groupKey: string;
+  primaryItem: MediaItem;
+  versions: MediaItem[];
 }
 
 export interface WatchHistoryRecord {
@@ -208,15 +220,35 @@ export interface SubtitleCue {
   layer: number;
 }
 
-export type SubtitleLangTag = 'zh' | 'en' | 'zh-en' | 'und';
+export type SubtitleLangTag = 'zh' | 'en' | 'zh-en' | 'ja' | 'ko' | 'und';
+
+export type SubtitleEncoding = 'auto' | 'utf-8' | 'gbk' | 'gb18030' | 'big5' | 'shift-jis';
+
+export interface BitmapSubtitleDisplay {
+  startMs: number;
+  endMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  rgba: ArrayBuffer;
+}
 
 export interface ExternalSubtitleTrack {
   id: string;
   label: string;
-  format: 'ass' | 'ssa' | 'srt' | 'vtt';
+  format: 'ass' | 'ssa' | 'srt' | 'vtt' | 'smi' | 'sup';
+  bitmapPath?: string;
+  importedSup?: boolean;
+  pairedUrl?: string;
   sourceUrl: string;
   langTag: SubtitleLangTag;
   cues: SubtitleCue[];
+  originalCues?: SubtitleCue[];
+  rawBytes?: ArrayBuffer;
+  encoding?: SubtitleEncoding;
 }
 
 export interface PlayerTrackItem {
@@ -260,6 +292,7 @@ export interface MediaDetailParams {
 }
 
 export interface SourceFormParams {
+  cloud?: boolean;
   editingSource?: MediaSource;
 }
 
@@ -360,4 +393,16 @@ export interface LibraryTabSummary {
   totalMovies: number;
   totalSeries: number;
   totalEpisodes: number;
+}
+
+export interface TmdbCandidate {
+  kind: 'movie' | 'tv';
+  tmdbId: number;
+  title: string;
+  originalTitle: string;
+  year: number;
+  rating: number;
+  overview: string;
+  posterUrl: string;
+  backdropUrl: string;
 }

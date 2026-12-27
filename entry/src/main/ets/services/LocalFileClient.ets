@@ -188,6 +188,7 @@ export class LocalFileClient {
         fullUrl: child,
         isDirectory,
         size,
+        sizeKnown: true,
         lastModified,
         contentType: LocalFileClient.contentTypeOf(name),
         isVideo: !isDirectory && Formatters.isVideoFile(name),
@@ -206,6 +207,20 @@ export class LocalFileClient {
 
   static async readText(path: string): Promise<string> {
     return await fs.readText(path);
+  }
+
+  static async readBytes(path: string, maxBytes: number = 16 * 1024 * 1024): Promise<ArrayBuffer> {
+    const stat = await fs.stat(path);
+    const len = Math.min(Math.max(0, stat.size), maxBytes);
+    if (len === 0) return new ArrayBuffer(0);
+    const file = await fs.open(path, fs.OpenMode.READ_ONLY);
+    try {
+      const buf = new ArrayBuffer(len);
+      const readLen = await fs.read(file.fd, buf, { offset: 0, length: len });
+      return readLen < len ? buf.slice(0, Math.max(0, readLen)) : buf;
+    } finally {
+      await fs.close(file.fd);
+    }
   }
 
   /** 把授权的本机图片复制进缓存目录，返回可直接交给 Image 的沙箱路径。 */

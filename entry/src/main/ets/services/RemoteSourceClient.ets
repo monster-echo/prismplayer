@@ -61,6 +61,26 @@ export class RemoteSourceClient {
     return entries;
   }
 
+  // Expand only known subtitle directories, never pull a sibling movie into this list.
+  static async subtitleEntries(source: MediaSource, entries: RemoteFileEntry[]): Promise<RemoteFileEntry[]> {
+    if (!['smb', 'webdav', 'alist', 'local'].includes(source.type)) return entries;
+    Formatters.pairVobSub(entries);
+    const combined = entries.slice();
+    for (const dir of entries) {
+      if (!dir.isDirectory || !Formatters.subtitleFolder(dir.name)) continue;
+      try {
+        const children = await RemoteSourceClient.listDirectory(source, dir.path);
+        Formatters.pairVobSub(children);
+        for (const child of children) {
+          if (!child.isDirectory && child.isSubtitle) combined.push(child);
+        }
+      } catch (_e) {
+        // A denied subsidiary folder must not discard the playable movie.
+      }
+    }
+    return combined;
+  }
+
   static async fetchText(urlOrPath: string, source?: MediaSource): Promise<string> {
     if (source && source.type === 'local') {
       return LocalFileClient.readText(urlOrPath);
@@ -81,6 +101,12 @@ export class RemoteSourceClient {
   static async fetchImageBytes(url: string, source?: MediaSource): Promise<ArrayBuffer> {
     if (source && source.type === 'smb') {
       return SmbClient.fetchBytes(url, source);
+    }
+    if (source && (source.type === 'webdav' || source.type === 'alist')) {
+      const origin = source.baseUrl.match(/^https?:\/\/[^/?#]+/i);
+      if (origin && url.toLowerCase().startsWith(origin[0].toLowerCase() + '/')) {
+        return WebDavClient.fetchBytes(url, source);
+      }
     }
     const res = await WebDavClient.fetchRangeChunkForNative(url, '', 0, 16 * 1024 * 1024 - 1, false);
     return res.data;

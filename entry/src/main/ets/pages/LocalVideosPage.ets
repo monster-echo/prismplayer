@@ -322,6 +322,15 @@ struct LocalVideosPage {
               .enabled(!this.store.isScanning)
               .onClick(() => { this.rescan(); })
           }
+          Button('Wi-Fi 传片')
+            .height(36)
+            .fontSize(12)
+            .fontColor(Color.White)
+            .backgroundColor($r('app.color.accent_blue'))
+            .borderRadius(10)
+            .onClick(() => {
+              this.getUIContext().getRouter().pushUrl({ url: 'pages/WifiTransferPage' });
+            })
           Button('片源管理')
             .height(36)
             .fontSize(12)
@@ -376,6 +385,18 @@ struct LocalVideosPage {
                   Blank()
                   if (this.mode === 'videos') {
                     this.sortButton()
+                  } else {
+                    Text('Wi-Fi 传片')
+                      .fontSize(12)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor($r('app.color.accent_blue'))
+                      .height(32)
+                      .padding({ left: 12, right: 12 })
+                      .borderRadius(16)
+                      .backgroundColor($r('app.color.fill_subtle'))
+                      .onClick(() => {
+                        this.getUIContext().getRouter().pushUrl({ url: 'pages/WifiTransferPage' });
+                      })
                   }
                 }
                 .width('100%')

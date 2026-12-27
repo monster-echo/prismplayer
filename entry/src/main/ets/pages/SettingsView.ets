@@ -61,7 +61,7 @@ export struct SettingsView {
     const u = this.storageUsage;
     this.getUIContext().showAlertDialog({
       title: '清空缓存',
-      message: `将删除 ${Formatters.formatBytes(u.cacheBytes)} 缓存（封面、字幕、分享图），不影响影库和本机文件。`,
+      message: `将删除 ${Formatters.formatBytes(u.cacheBytes)} 缓存（播放分块、封面、临时文件），保留影库、已保存字幕和本机影片。`,
       primaryButton: {
         value: '取消',
         action: () => {}
@@ -353,8 +353,8 @@ export struct SettingsView {
             Divider().color($r('app.color.divider')).margin({ left: 62 })
             this.settingNavRow(
               $r('app.media.ic_tmdb_clapboard'),
-              'TMDB 海报墙刮削',
-              this.store.settings.tmdbApiKey ? 'Key 已配置' : '公开元数据 / NFO',
+              '海报与影片信息',
+              this.store.settings.tmdbApiKey ? 'TMDB' : '',
               () => this.onOpenTmdbConfig()
             )
             Divider().color($r('app.color.divider')).margin({ left: 62 })

@@ -23,6 +23,8 @@ export class LocalVideoIndex {
   /** 相册导入的视频 remotePath 是 file://media/...，与 Download 根目录无关；
    * 统一归到这个虚拟文件夹，别让用户看到 com.tencent.mqq / 数字相册 ID 之类的内部目录名。 */
   static readonly GALLERY_FOLDER: string = '__gallery__';
+  /** Wi-Fi 传片保存在应用沙箱 wifi_uploads 目录，归到独立虚拟文件夹。 */
+  static readonly WIFI_TRANSFER_FOLDER: string = '__wifi_transfer__';
 
   static isLocalVideo(item: MediaItem): boolean {
     return item.sourceType === 'local' && (item.mediaType === 'movie' || item.mediaType === 'episode');
@@ -49,6 +51,7 @@ export class LocalVideoIndex {
   static folderPath(item: MediaItem, rootUri: string): string {
     const full = LocalVideoIndex.decode(item.remotePath || '');
     if (full.startsWith('file://media/')) return LocalVideoIndex.GALLERY_FOLDER;
+    if (full.includes('/wifi_uploads/')) return LocalVideoIndex.WIFI_TRANSFER_FOLDER;
     const root = LocalVideoIndex.normalizeRoot(rootUri);
     let rel = full;
     if (root) {
@@ -64,6 +67,7 @@ export class LocalVideoIndex {
   /** 文件夹展示名：子目录取最后一段，根目录取根 URI 的最后一段。 */
   static folderLabel(path: string, rootUri: string): string {
     if (path === LocalVideoIndex.GALLERY_FOLDER) return '相册';
+    if (path === LocalVideoIndex.WIFI_TRANSFER_FOLDER) return 'Wi-Fi 传片';
     const source = path && path.length > 0 ? path : LocalVideoIndex.normalizeRoot(rootUri);
     const parts = source.split('/').filter((p: string) => p.length > 0);
     if (parts.length === 0) return '根目录';

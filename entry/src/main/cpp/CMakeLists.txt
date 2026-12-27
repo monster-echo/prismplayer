@@ -13,6 +13,8 @@ endif()
 include_directories(
     ${NATIVERENDER_ROOT_PATH}
     ${NATIVERENDER_ROOT_PATH}/include
+    ${NATIVERENDER_ROOT_PATH}/third_party/ffmpeg/include
+    ${NATIVERENDER_ROOT_PATH}/third_party/dav1d/include
 )
 
 # UnRAR（RARDLL 模式）：字幕站常用 RAR 打包，系统 zlib 只能解 ZIP
@@ -46,12 +48,16 @@ add_library(prismplayer SHARED
     xcomponent_bridge.cpp
     smb2_client.cpp
     disk_cache.cpp
+    tls_socket.cpp
     stream_proxy.cpp
     player_engine.cpp
+    unified_player.cpp
     metadata_probe.cpp
+    bitmap_subtitle_decoder.cpp
+    wifi_transfer_server.cpp
 )
 
-target_compile_definitions(prismplayer PRIVATE _FILE_OFFSET_BITS=64)
+target_compile_definitions(prismplayer PRIVATE _FILE_OFFSET_BITS=64 __STDC_CONSTANT_MACROS)
 
 target_link_libraries(prismplayer PUBLIC
     unrar
@@ -62,7 +68,26 @@ target_link_libraries(prismplayer PUBLIC
     libavmetadata_extractor.so
     libnative_media_codecbase.so
     libnative_media_core.so
+    libnative_media_vdec.so
+    libohaudio.so
     libhilog_ndk.z.so
+    libz.so
     dl
     pthread
 )
+
+if(TARGET ijkplayer::avformat)
+    target_link_libraries(prismplayer PUBLIC
+        ijkplayer::avformat
+        ijkplayer::avcodec
+        ijkplayer::avutil
+        ijkplayer::swscale
+        ijkplayer::swresample
+    )
+endif()
+
+set(DAV1D_LIB "${NATIVERENDER_ROOT_PATH}/third_party/dav1d/libs/${OHOS_ARCH}/libdav1d.a")
+if(EXISTS "${DAV1D_LIB}")
+    target_compile_definitions(prismplayer PRIVATE PRISM_ENABLE_DAV1D=1)
+    target_link_libraries(prismplayer PUBLIC "${DAV1D_LIB}")
+endif()

@@ -15,13 +15,29 @@
 
 #include "disk_cache.h"
 #include "smb2_client.h"
+#include "tls_socket.h"
 
 namespace prism {
+
+struct ParsedHttpUrl {
+    std::string scheme;
+    std::string host;
+    std::string port;
+    std::string path;
+    bool valid = false;
+};
+
+ParsedHttpUrl ParseHttpUrl(const std::string& url);
+std::string FormatHttpHostHeader(const std::string& scheme, const std::string& host, const std::string& port);
+std::string ResolveHttpRedirectUrl(const std::string& baseUrl, const std::string& location);
+bool ShouldInjectDouyinReferer(const std::string& url);
+bool DecodeChunkedBody(const std::vector<uint8_t>& raw, std::vector<uint8_t>& out);
 
 struct StreamConfig {
     std::string url;
     std::string authHeader;
     std::string userAgent = "PrismPlayer/1.0";
+    std::string referer;
     bool allowInsecureTls = false;
     bool cacheAlist302 = true;
     // Optional explicit SMB parameters
@@ -39,7 +55,7 @@ struct StreamStats {
     int64_t cacheMisses = 0;
     int64_t cachedBytes = 0;
     int64_t totalSize = -1;
-    /** 播放器最近一次请求的起始字节；用于计算“当前读点前方连续缓存” */
+    /** 下一待交付字节。长连接每交付一个块就推进，文件结束时等于 totalSize。 */
     int64_t lastReadPos = 0;
     int64_t bufferedAheadBytes = 0;
     int64_t bufferedStartBytes = 0;
@@ -78,9 +94,21 @@ public:
     void ClearDiskCache();
 
     std::string RegisterStream(const std::string& streamId, const StreamConfig& config);
+    std::string StartCast(const std::string& streamId, const std::string& address);
+    bool RenewCast(const std::string& streamId);
+    void StopCast(const std::string& streamId = "");
     void UnregisterStream(const std::string& streamId);
+    void ResetConnections(const std::string& streamId = "");
+    size_t ActiveHttpConnCount();
     StreamStats GetStats(const std::string& streamId, int64_t fromByte = -1);
     std::string GetCacheBitmap(const std::string& streamId, int64_t startBlock, int32_t count);
+
+    /**
+     * Strictly cache-only read (RAM + DiskBlockCache). Never initiates network I/O.
+     * Used by keyframe scrub thumbnail extraction so scrubbing never blocks on network.
+     */
+    bool ReadCachedBytes(const std::string& streamId, int64_t offset, size_t len,
+                         uint8_t* out, size_t& bytesRead, int64_t& totalSizeOut);
 
     void SetHttpsDispatcher(HttpsFetchDispatcher dispatcher);
     void CompleteHttpsRequest(
@@ -97,7 +125,20 @@ private:
 
     void AcceptLoop();
     void MaintainLoop();
-    void HandleClient(int clientFd);
+    struct CastTicket {
+        std::string streamId;
+        std::string path;
+        std::atomic<int64_t> deadline{0};
+        std::mutex mutex;
+        std::unordered_set<int> clients;
+        int listener = -1;
+    };
+    std::mutex castMutex_;
+    std::shared_ptr<CastTicket> cast_;
+    std::thread castThread_;
+    void CloseCastLocked();
+    void AcceptCast(const std::shared_ptr<CastTicket>& ticket);
+    void HandleClient(int clientFd, const std::shared_ptr<CastTicket>& ticket = nullptr);
     UpstreamChunkResult FetchUpstreamRange(
         const std::string& streamId,
         const StreamConfig& config,
@@ -110,6 +151,7 @@ private:
         const std::string& url,
         const std::string& authHeader,
         const std::string& userAgent,
+        const std::string& referer,
         int64_t rangeStart,
         int64_t rangeEnd,
         bool headOnly,
@@ -122,6 +164,8 @@ private:
         const std::string& url,
         const std::string& authHeader,
         const std::string& userAgent,
+        const std::string& referer,
+        bool allowInsecureTls,
         int64_t rangeStart,
         int64_t rangeEnd,
         const StreamDataCallback& onData);
@@ -185,11 +229,13 @@ private:
     struct HttpConn {
         int fd = -1;
         std::atomic<int> rawFd{-1};
+        std::unique_ptr<TlsSocket> tls;
         std::mutex opMutex;
         int64_t lastUsedMs = 0;
         ~HttpConn();
     };
     std::shared_ptr<HttpConn> GetHttpConn(const std::string& key);
+    bool IsHttpStreamActive(const std::string& streamId);
     void CloseHttpConn(const std::shared_ptr<HttpConn>& conn);
     void CloseHttpConns(const std::string& streamId);
     bool IsStreamActive(const std::string& streamId);
@@ -220,12 +266,21 @@ private:
     std::list<CacheEntry> lruList_;
     std::unordered_map<CacheKey, std::list<CacheEntry>::iterator, CacheKeyHash> cacheMap_;
 
+    struct PrefetchPlan {
+        uint64_t generation = 0;
+        int64_t anchorBlock = 0;
+        std::atomic<int64_t> endBlock{0};
+        std::atomic<int64_t> nextBlock{0};
+        std::atomic<int> activeWorkers{0};
+        std::atomic<bool> cancelled{false};
+    };
+
     std::mutex httpConnMutex_;
+    std::unordered_set<std::string> activeHttpStreams_;
     std::unordered_map<std::string, std::shared_ptr<HttpConn>> httpConns_;
     std::mutex prefetchMutex_;
-    std::unordered_map<std::string, int> prefetchActive_;
-    std::unordered_map<std::string, int64_t> prefetchAnchor_;
-    std::unordered_map<std::string, int64_t> prefetchEnd_;
+    uint64_t prefetchGenSeq_ = 0;
+    std::unordered_map<std::string, std::shared_ptr<PrefetchPlan>> prefetchPlans_;
 
     std::unique_ptr<DiskBlockCache> diskCache_;
     std::mutex diskKeyMutex_;

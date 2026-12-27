@@ -1,11 +1,12 @@
 import { describe, it, expect } from '@ohos/hypium';
 import { AppConstants } from '../main/ets/common/Constants';
 import { Formatters } from '../main/ets/common/Formatters';
-import { MediaItem, MediaSource, MediaSourceType, SeriesGroup } from '../main/ets/common/Types';
+import { MediaItem, MediaSource, MediaSourceType, SeriesGroup, WatchHistoryRecord } from '../main/ets/common/Types';
 import { DouyinClient } from '../main/ets/services/DouyinClient';
 import { EmbyClient, EmbySessionContext } from '../main/ets/services/EmbyClient';
 import { IptvClient } from '../main/ets/services/IptvClient';
 import { LocalFileClient } from '../main/ets/services/LocalFileClient';
+import { Layout } from '../main/ets/common/Layout';
 import { LibraryCatalog } from '../main/ets/services/LibraryCatalog';
 import { LocalFolderGroup, LocalVideoIndex } from '../main/ets/services/LocalVideoIndex';
 import { NfoParser } from '../main/ets/services/NfoParser';
@@ -14,11 +15,43 @@ import { RemoteSourceClient } from '../main/ets/services/RemoteSourceClient';
 import { S3Client } from '../main/ets/services/S3Client';
 import { SmbClient } from '../main/ets/services/SmbClient';
 import { SubtitleEngine } from '../main/ets/services/SubtitleEngine';
+import { OnlineSubtitleResult, SubtitleService } from '../main/ets/services/SubtitleService';
 import { WebDavClient } from '../main/ets/services/WebDavClient';
 import { YouTubeClient } from '../main/ets/services/YouTubeClient';
 
 export default function localUnitTest() {
   describe('PrismPlayerCoreUnitTests', () => {
+    it('resumes_only_unfinished_playable_positions', 0, () => {
+      const rec: WatchHistoryRecord = {
+        itemId: 'm1', title: '', subtitleLabel: '', posterUrl: '', streamUrl: '', sourceId: '',
+        positionMs: 5000, durationMs: 100000, audioTrackIndex: -1, subtitleTrackIndex: -1,
+        subtitleDelayMs: 0, playbackRate: 1, maskEnabled: -1, maskYTop: 0, maskYBottom: 1,
+        updatedAt: 0, finished: false
+      };
+      const history = LibraryCatalog.buildHistoryMap([rec]);
+      expect(LibraryCatalog.resumePosition()).assertEqual(0);
+      expect(LibraryCatalog.resumePosition(rec)).assertEqual(0);
+      expect(LibraryCatalog.matchesWatchFilter('m1', 'in_progress', history)).assertFalse();
+      rec.positionMs = 5001;
+      expect(LibraryCatalog.resumePosition(rec)).assertEqual(5001);
+      expect(LibraryCatalog.matchesWatchFilter('m1', 'in_progress', history)).assertTrue();
+      rec.finished = true;
+      expect(LibraryCatalog.resumePosition(rec)).assertEqual(0);
+      rec.finished = false;
+      rec.positionMs = rec.durationMs;
+      expect(LibraryCatalog.resumePosition(rec)).assertEqual(0);
+      rec.positionMs = Number.NaN;
+      expect(LibraryCatalog.resumePosition(rec)).assertEqual(0);
+    });
+
+    it('does_not_reserve_a_sidebar_on_phones', 0, () => {
+      const width = Layout.contentWidth(440, 'sm', Layout.sidebarWidth('sm', false));
+      expect(width).assertEqual(400);
+      expect(Layout.cardColumns(width, 92, 12, 7)).assertEqual(3);
+      expect(Layout.sidebarWidth('md', false)).assertEqual(Layout.RAIL_WIDTH);
+      expect(Layout.sidebarWidth('lg', false)).assertEqual(Layout.SIDEBAR_LG);
+    });
+
     it('parses_movie_and_tv_filenames', 0, () => {
       const movie = Formatters.parseMediaFilename('Dune.Part.Two.2024.2160p.WEB-DL.H265.HDR.mkv');
       expect(movie.mediaType).assertEqual('movie');
@@ -546,6 +579,82 @@ https://cdn.example.com/cinema.mp4`;
       const resolved = await RemoteSourceClient.resolvePlayableStream(item, src);
       expect(resolved.streamUrl).assertEqual('https://192.168.1.99:32400/library/parts/9/17000/file.avi?X-Plex-Token=new_tok');
       expect(resolved.subtitleUrl).assertEqual('http://10.0.0.2:32400/library/streams/12?X-Plex-Token=new_tok');
+    });
+
+    it('subtitle_precision_ascii_fingerprint_hash_and_ranking', 0, () => {
+      // L3: 去重音归一化
+      expect(SubtitleService.normalizeAsciiQuery('Les Misérables')).assertEqual('Les Miserables');
+
+      // L1: OpenSubtitles 64-bit MovieHash 纯函数校验
+      const head = new Uint8Array(65536);
+      const tail = new Uint8Array(65536);
+      head[0] = 1;
+      tail[0] = 2;
+      const hash = SubtitleService.computeMovieHashFromChunks(head, tail, 1048576);
+      // 1048576 (0x100000) + 1 + 2 = 0x100003
+      expect(hash).assertEqual('0000000000100003');
+
+      // L4: 版本指纹提取（真实 Plex 电影文件名）
+      const fp = SubtitleService.extractReleaseFingerprint('Les.Misérables.2019.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4');
+      expect(fp.year).assertEqual(2019);
+      expect(fp.source).assertEqual('bluray');
+      expect(fp.group).assertEqual('yts');
+      expect(fp.resolution).assertEqual('1080p');
+
+      // L4: 重排 —— 哈希精准 > 同年份同压制组(版本匹配) > 同年份普通 > 错年份(2012)沉底
+      const candidates: OnlineSubtitleResult[] = [
+        {
+          id: 'wrong_2012',
+          title: 'Les.Miserables.2012.1080p.BluRay.x264.YIFY.chs.ass',
+          language: 'zh',
+          langLabel: '中文',
+          format: 'ASS',
+          downloadUrl: 'https://example.com/2012.ass',
+          sourceName: 'Assrt'
+        },
+        {
+          id: 'ok_2019_web',
+          title: 'Les.Miserables.2019.1080p.WEB-DL.srt',
+          language: 'zh',
+          langLabel: '中文',
+          format: 'SRT',
+          downloadUrl: 'https://example.com/2019_web.srt',
+          sourceName: 'SubDL'
+        },
+        {
+          id: 'best_2019_yts',
+          title: 'Les.Miserables.2019.1080p.BluRay.x264-[YTS.MX].zh.srt',
+          language: 'zh',
+          langLabel: '中文',
+          format: 'SRT',
+          downloadUrl: 'https://example.com/2019_yts.srt',
+          sourceName: 'SubDL'
+        },
+        {
+          id: 'hash_hit',
+          title: 'Les.Miserables.2019.BluRay.srt',
+          language: 'zh',
+          langLabel: '中文',
+          format: 'SRT',
+          downloadUrl: 'osdl://download?file_id=1',
+          sourceName: 'OpenSubtitles',
+          matchBadge: '哈希精准'
+        }
+      ];
+      const ranked = SubtitleService.rankSubtitleResults(
+        candidates,
+        'Les.Misérables.2019.1080p.BluRay.x264.AAC5.1-[YTS.MX].mp4',
+        'Les Miserables',
+        'all',
+        2019
+      );
+      expect(ranked.length).assertEqual(4);
+      expect(ranked[0].id).assertEqual('hash_hit');
+      expect(ranked[0].matchBadge).assertEqual('哈希精准');
+      expect(ranked[1].id).assertEqual('best_2019_yts');
+      expect(ranked[1].matchBadge).assertEqual('版本匹配');
+      expect(ranked[2].id).assertEqual('ok_2019_web');
+      expect(ranked[3].id).assertEqual('wrong_2012');
     });
 
   });

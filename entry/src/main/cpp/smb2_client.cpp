@@ -25,6 +25,10 @@
 #define SMB_LOGE(...) ((void)0)
 #endif
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 namespace prism {
 
 namespace {
@@ -478,6 +482,10 @@ int ConnectWithTimeout(const std::string& host, int port, int timeoutSec, std::s
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     int nodelay = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
     return fd;
 }
 
@@ -571,7 +579,15 @@ Smb2Session::~Smb2Session() {
     Disconnect();
 }
 
+void Smb2Session::ShutdownSocket() {
+    int fd = rawSockFd_.load();
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+    }
+}
+
 void Smb2Session::Disconnect() {
+    rawSockFd_.store(-1);
     if (sockFd_ >= 0) {
         // 优雅关闭：先 TREE_DISCONNECT 再 LOGOFF。只 close 的话服务端会把这个会话
         // 挂到自身超时才回收；反复重连（重启、读失败重试）会堆积僵尸会话，
@@ -698,6 +714,7 @@ bool Smb2Session::Connect(const SmbConnectionConfig& config, std::string& errOut
 
     sockFd_ = ConnectWithTimeout(config.host, config.port, 8, errOut);
     if (sockFd_ < 0) return false;
+    rawSockFd_.store(sockFd_);
 
     if (!DoNegotiate(errOut)) {
         Disconnect();

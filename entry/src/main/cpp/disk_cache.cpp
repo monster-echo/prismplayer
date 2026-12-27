@@ -4,13 +4,24 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#ifdef __OHOS__
 #include <hilog/log.h>
-#include <mutex>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #undef LOG_TAG
 #define LOG_TAG "PrismDiskCache"
+#else
+#define LOG_APP 0
+#define OH_LOG_INFO(...) ((void)0)
+#define OH_LOG_WARN(...) ((void)0)
+#define OH_LOG_ERROR(...) ((void)0)
+#define OH_LOG_DEBUG(...) ((void)0)
+#endif
+#include <mutex>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#if defined(__OHOS__) || defined(PRISM_USE_ZLIB)
+#include <zlib.h>
+#endif
+#include <unistd.h>
 
 namespace prism {
 
@@ -73,7 +84,18 @@ bool PwriteAll(int fd, const void* data, size_t len, int64_t offset) {
     return true;
 }
 
+constexpr int64_t kMiB = 1024LL * 1024;
+constexpr int64_t kReserve = 512 * kMiB;
+int64_t FreeBytes(int fd) {
+    struct statvfs info{};
+    if (fstatvfs(fd, &info) != 0) return -1;
+    return static_cast<int64_t>(info.f_bavail) * (info.f_frsize ? info.f_frsize : info.f_bsize);
+}
+
 uint32_t Crc32(const uint8_t* data, size_t len) {
+#if defined(__OHOS__) || defined(PRISM_USE_ZLIB)
+    return static_cast<uint32_t>(crc32(0, data, static_cast<uInt>(len)));
+#else
     static uint32_t table[256];
     static std::once_flag once;
     std::call_once(once, []() {
@@ -90,6 +112,7 @@ uint32_t Crc32(const uint8_t* data, size_t len) {
         c = table[(c ^ data[i]) & 0xFF] ^ (c >> 8);
     }
     return c ^ 0xFFFFFFFFU;
+#endif
 }
 
 } // namespace
@@ -149,6 +172,17 @@ bool DiskBlockCache::WriteEntry(uint32_t slot, const Entry& entry) {
     return PwriteAll(indexFd_, &e, sizeof(e), kHeaderSize + static_cast<int64_t>(slot) * sizeof(DiskEntry));
 }
 
+int64_t DiskBlockCache::BudgetBytes(int64_t requested, int64_t availableWithCache) {
+    if (requested <= 0) return 0;
+    if (availableWithCache < 0) return std::min<int64_t>(requested, 128 * kMiB);
+    const auto safe = std::min(availableWithCache - kReserve, availableWithCache / 3);
+    if (safe < 64 * kMiB) return 0;
+    if (requested <= safe) return requested;
+    int64_t tier = 64 * kMiB;
+    while (tier * 2 <= safe && tier * 2 <= requested) tier *= 2;
+    return tier;
+}
+
 bool DiskBlockCache::Open(const std::string& dir, int64_t maxBytes, int64_t perStreamBytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     Close();
@@ -162,13 +196,6 @@ bool DiskBlockCache::Open(const std::string& dir, int64_t maxBytes, int64_t perS
         return false;
     }
 
-    slotSize_ = 1024 * 1024;
-    maxSlots_ = static_cast<uint32_t>(maxBytes / slotSize_);
-    if (maxSlots_ < 64) maxSlots_ = 64;
-    if (maxSlots_ > 4096) maxSlots_ = 4096;
-    perStreamBytes_ = perStreamBytes > 0 ? perStreamBytes : maxBytes;
-    if (perStreamBytes_ > maxBytes) perStreamBytes_ = maxBytes;
-
     dataFd_ = open(dataPath_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     indexFd_ = open(indexPath_.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (dataFd_ < 0 || indexFd_ < 0) {
@@ -180,6 +207,21 @@ bool DiskBlockCache::Open(const std::string& dir, int64_t maxBytes, int64_t perS
     struct stat st{};
     int64_t dataSize = 0;
     if (fstat(dataFd_, &st) == 0) dataSize = static_cast<int64_t>(st.st_size);
+
+    // A previously populated cache counts as reclaimable, never count sparse holes.
+    const int64_t free = FreeBytes(dataFd_);
+    const int64_t allocated = static_cast<int64_t>(st.st_blocks) * 512;
+    const int64_t budget = BudgetBytes(maxBytes, free < 0 ? -1 : free + allocated);
+    if (budget == 0) {
+        // Only evict the regenerable media cache, never database or user downloads.
+        if (ftruncate(indexFd_, 0) == 0) ftruncate(dataFd_, 0);
+        Close();
+        return false;
+    }
+    slotSize_ = kMiB;
+    maxSlots_ = static_cast<uint32_t>(std::clamp<int64_t>(budget / slotSize_, 64, 4096));
+    perStreamBytes_ = perStreamBytes > 0 ? std::min(perStreamBytes, budget) : budget;
+    if (budget < maxBytes) perStreamBytes_ = std::min(perStreamBytes_, budget * 3 / 4);
 
     uint32_t oldMax = 0, oldSlot = 0, oldEntry = 0;
     bool valid = ReadHeader(oldMax, oldSlot, oldEntry) && oldMax == maxSlots_;
@@ -218,7 +260,7 @@ bool DiskBlockCache::Open(const std::string& dir, int64_t maxBytes, int64_t perS
     streamBytes_.clear();
     streamCounts_.clear();
     freeSlots_.clear();
-    nextSlot_ = 0;
+    writesBeforeSpaceCheck_ = 0;
     seq_ = 0;
 
     for (uint32_t slot = 0; slot < maxSlots_; ++slot) {
@@ -240,8 +282,9 @@ bool DiskBlockCache::Open(const std::string& dir, int64_t maxBytes, int64_t perS
         streamBytes_[e.streamHash] += e.length;
         streamCounts_[e.streamHash]++;
         if (e.lastUsed > seq_) seq_ = e.lastUsed;
-        if (slot + 1 > nextSlot_) nextSlot_ = slot + 1;
     }
+    // pop_back must allocate slot 0 first. Every slot was already classified above.
+    std::reverse(freeSlots_.begin(), freeSlots_.end());
     physicalBytes_ = dataSize;
     if (fstat(dataFd_, &st) == 0 && st.st_blocks > 0) {
         physicalBytes_ = static_cast<int64_t>(st.st_blocks) * 512;
@@ -265,7 +308,7 @@ void DiskBlockCache::Close() {
     map_.clear();
     streamBytes_.clear();
     streamCounts_.clear();
-    nextSlot_ = 0;
+    writesBeforeSpaceCheck_ = 0;
     seq_ = 0;
     physicalBytes_ = 0;
 }
@@ -352,6 +395,9 @@ bool DiskBlockCache::EvictGlobal(uint64_t activeHash, int64_t currentReadBlock, 
 bool DiskBlockCache::Put(uint64_t streamHash, int64_t blockIndex, const uint8_t* data, size_t len,
                          int64_t currentReadBlock) {
     if (data == nullptr || len == 0 || len > slotSize_) return false;
+    // CRC is CPU work over a caller-owned immutable packet. Do not serialize it
+    // with reads and playback stats on the disk-cache mutex.
+    const uint32_t checksum = Crc32(data, len);
     std::lock_guard<std::mutex> lock(mutex_);
     if (dataFd_ < 0 || indexFd_ < 0) return false;
 
@@ -364,6 +410,12 @@ bool DiskBlockCache::Put(uint64_t streamHash, int64_t blockIndex, const uint8_t*
         return true;
     }
 
+    if (writesBeforeSpaceCheck_ == 0) {
+        const int64_t free = FreeBytes(dataFd_);
+        if (free >= 0 && free < kReserve + 8 * kMiB) return false;
+        writesBeforeSpaceCheck_ = 8;
+    }
+    --writesBeforeSpaceCheck_;
     const int64_t perStreamSlots = perStreamBytes_ / slotSize_;
     auto cit = streamCounts_.find(streamHash);
     if (perStreamSlots > 0 && cit != streamCounts_.end() && cit->second >= perStreamSlots) {
@@ -377,8 +429,6 @@ bool DiskBlockCache::Put(uint64_t streamHash, int64_t blockIndex, const uint8_t*
     if (!freeSlots_.empty()) {
         slot = freeSlots_.back();
         freeSlots_.pop_back();
-    } else if (nextSlot_ < maxSlots_) {
-        slot = nextSlot_++;
     } else if (!EvictGlobal(streamHash, currentReadBlock, slot)) {
         return false;
     } else {
@@ -397,7 +447,7 @@ bool DiskBlockCache::Put(uint64_t streamHash, int64_t blockIndex, const uint8_t*
     Entry e{};
     e.streamHash = streamHash;
     e.blockIndex = blockIndex;
-    e.crc = Crc32(data, len);
+    e.crc = checksum;
     e.flags = 1;
     e.lastUsed = ++seq_;
     e.length = static_cast<uint32_t>(len);
@@ -510,11 +560,11 @@ void DiskBlockCache::ClearAll() {
     }
     entries_.assign(maxSlots_, Entry{});
     freeSlots_.clear();
-    for (uint32_t i = 0; i < maxSlots_; ++i) freeSlots_.push_back(i);
+    for (uint32_t i = maxSlots_; i > 0; --i) freeSlots_.push_back(i - 1);
     map_.clear();
     streamBytes_.clear();
     streamCounts_.clear();
-    nextSlot_ = 0;
+    writesBeforeSpaceCheck_ = 0;
     seq_ = 0;
     physicalBytes_ = 0;
 }

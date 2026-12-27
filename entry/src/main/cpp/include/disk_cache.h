@@ -38,6 +38,8 @@ public:
     int64_t PerStreamBytes() const;
     int64_t StreamBytes(uint64_t streamHash) const;
 
+    // Select stable capacity tiers so small changes in free space do not invalidate the index.
+    static int64_t BudgetBytes(int64_t requested, int64_t availableWithCache);
     static uint64_t HashStream(const std::string& streamId);
 
 private:
@@ -78,11 +80,10 @@ private:
     std::string indexPath_;
     int dataFd_ = -1;
     int indexFd_ = -1;
-    int64_t maxBytes_ = 0;
     int64_t perStreamBytes_ = 0;
     uint32_t slotSize_ = 1024 * 1024;
     uint32_t maxSlots_ = 0;
-    uint32_t nextSlot_ = 0;
+    uint32_t writesBeforeSpaceCheck_ = 0;
     uint64_t seq_ = 0;
     int64_t physicalBytes_ = 0;
 

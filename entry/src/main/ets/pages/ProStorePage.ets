@@ -122,15 +122,32 @@ struct ProStorePage {
                 .border({ width: 1, color: '#44F5B841' })
 
                 Column({ space: 10 }) {
-                  Text('Pro 核心专享权益')
+                  Text('免费版已包含核心观影体验')
+                    .fontSize(13)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor($r('app.color.success'))
+                  Text('本机播放、Wi-Fi 传片、4K HDR 硬解、ASS 双语字幕、学习复读/遮挡字幕、自动海报墙与 2 个网络片源全部免费无广告。')
+                    .fontSize(12)
+                    .lineHeight(18)
+                    .fontColor($r('app.color.text_secondary'))
+                }
+                .width('100%')
+                .padding(14)
+                .borderRadius(12)
+                .backgroundColor($r('app.color.bg_elevated'))
+                .border({ width: 0.7, color: $r('app.color.border_subtle') })
+                .alignItems(HorizontalAlign.Start)
+
+                Column({ space: 10 }) {
+                  Text('升级 Pro 解锁扩展权益')
                   .fontSize(14)
                   .fontWeight(FontWeight.Bold)
                   .fontColor($r('app.color.text_secondary'))
 
-                  this.benefitCard($r('app.media.ic_cloud_alist'), '无限 WebDAV / Alist / NAS 媒体源', '突破免费版 1 源上限，同时聚合阿里云盘、夸克与多台群晖')
-                  this.benefitCard($r('app.media.ic_codec_hw'), '4K HDR 硬解与 FFmpeg 双核兜底', '原生 OH_AVPlayer 零拷贝硬解 + @ohos/ijkplayer 全封装兼容')
-                  this.benefitCard($r('app.media.ic_file_subtitle'), 'ASS / SSA 特效与双语字幕引擎', '支持中英双语、顶部注解、延时精确微调与自动同目录加载')
-                  this.benefitCard($r('app.media.ic_tmdb_clapboard'), '无限 TMDB 海报墙与智能合集', '自动区分电影/剧集季集分组，毫秒级断点跨屏续播')
+                  this.benefitCard($r('app.media.ic_cloud_alist'), '无限 NAS / 网盘 / 媒体库片源', '突破免费版 2 个网络源上限，同时管理群晖、飞牛、123云盘、Alist、Emby 与 Plex')
+                  this.benefitCard($r('app.media.ic_codec_hw'), '同一华为账号三端永久通用', '手机、平板、鸿蒙电脑（2in1）一次买断全端解锁，支持跨设备无缝接续')
+                  this.benefitCard($r('app.media.ic_file_subtitle'), '家庭组最多 5 人共享（家庭版）', '升级家庭永久版即可通过华为家庭组与家人共享完整 Pro 权益，无需重复购买')
+                  this.benefitCard($r('app.media.ic_tmdb_clapboard'), '一次性买断 · 拒绝按年订阅', '无自动续费、无广告追踪，持续免费获取后续高阶播放与片源更新')
                 }.width('100%').alignItems(HorizontalAlign.Start)
 
                 Column({ space: 10 }) {

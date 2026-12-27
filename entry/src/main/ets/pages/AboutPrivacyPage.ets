@@ -99,7 +99,7 @@ struct AboutPrivacyPage {
                   .fontSize(12)
                   .lineHeight(19)
                   .fontColor($r('app.color.text_secondary'))
-                  Text('• TMDB（The Movie Database）：仅在您主动配置 API Key 并开启刮削时按需请求影片名称查询，不含用户身份信息。')
+                  Text('• 网络影库自动补图时，会向已配置的 TMDB、Apple iTunes、维基百科或 TVmaze 查询片名。自动查询跳过本机和隐藏内容。手动搜索时会发送搜索词。')
                   .fontSize(12)
                   .lineHeight(19)
                   .fontColor($r('app.color.text_secondary'))
@@ -121,7 +121,7 @@ struct AboutPrivacyPage {
 
                 Column({ space: 8 }) {
                   Text('开源组件许可声明').fontSize(15).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
-                  Text('• FFmpeg / @ohos/ijkplayer（LGPL v2.1+，动态共享库调用）')
+                  Text('• FFmpeg / @ohos/ijkplayer（LGPL v2.1+，动态共享库调用）\n• dav1d（BSD 2-Clause，AV1 视频解码）')
                   .fontSize(12)
                   .fontColor($r('app.color.text_secondary'))
                   Text('• HarmonyOS NDK Media Kit（OH_AVPlayer / OH_AVMetadataExtractor）')

@@ -23,7 +23,7 @@ export struct SubtitleHubPage {
     if (!this.session.active) return '';
     const enabled = this.session.enabledTrackIds.length;
     const total = this.session.externalTracks.length;
-    const embedded = this.session.selectedEmbeddedTrack >= 0 ? '内嵌已选' : '内嵌关';
+    const embedded = !this.session.embeddedSupported ? '内嵌暂不可用' : this.session.selectedEmbeddedTrack >= 0 ? '内嵌已选' : '内嵌关';
     return `外挂 ${enabled}/${total} · ${embedded}`;
   }
 

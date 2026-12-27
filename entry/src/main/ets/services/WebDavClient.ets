@@ -1,4 +1,5 @@
 import { rcp } from '@kit.RemoteCommunicationKit';
+import { CloudDrive } from '../common/CloudDrive';
 import { Formatters } from '../common/Formatters';
 import { MediaSource, RemoteFileEntry } from '../common/Types';
 
@@ -146,7 +147,15 @@ export class WebDavClient {
       const rawHref = WebDavClient.extractFirstTagText(block, 'href');
       if (!rawHref) continue;
 
-      const decodedPath = WebDavClient.extractPathFromHref(rawHref);
+      // Only same-origin paths are eligible for the source's Basic credentials.
+      if (/^https?:\/\//i.test(rawHref)) {
+        const absolute = rawHref.match(/^https?:\/\/[^/]+/i);
+        const origin = baseUrl.match(/^https?:\/\/[^/]+/i);
+        if (!absolute || !origin || absolute[0].toLowerCase() !== origin[0].toLowerCase()) continue;
+      }
+      const resolvedHref = rawHref.startsWith('/') || /^https?:\/\//i.test(rawHref) ? rawHref :
+        WebDavClient.buildTargetUrl(baseUrl, currentDirPath) + rawHref;
+      const decodedPath = WebDavClient.extractPathFromHref(resolvedHref);
       const normDecodedDir = decodedPath.endsWith('/') ? decodedPath : `${decodedPath}/`;
       // Skip the directory itself (first response in standard WebDAV PROPFIND Depth: 1)
       if (normDecodedDir === expectedSelfPath || normDecodedDir === normCurrent) {
@@ -175,13 +184,14 @@ export class WebDavClient {
         relativePath = '/' + relativePath;
       }
 
-      const fullUrl = WebDavClient.joinRemoteFileUrl(baseUrl, rawHref);
+      const fullUrl = WebDavClient.joinRemoteFileUrl(baseUrl, resolvedHref);
       entries.push({
         name,
         path: relativePath,
         fullUrl,
         isDirectory,
         size,
+        sizeKnown: /^\d+$/.test(sizeStr.trim()),
         lastModified,
         contentType,
         isVideo: !isDirectory && Formatters.isVideoFile(name),
@@ -239,6 +249,7 @@ export class WebDavClient {
       throw new Error(`WebDAV HTTP ${resp.statusCode}`);
     }
     const xml = resp.toString() || '';
+    if (!CloudDrive.multistatus(xml)) throw new Error('没有收到 WebDAV 目录，请检查服务地址和挂载权限');
     return WebDavClient.parsePropfindXml(xml, source.baseUrl, dirPath);
   }
 
@@ -258,9 +269,41 @@ export class WebDavClient {
         ok: false,
         latencyMs: Date.now() - start,
         entryCount: 0,
-        message: Formatters.toFriendlyError(msg)
+        message: msg.includes("没有收到 WebDAV") ? msg : Formatters.toFriendlyError(msg)
       };
     }
+  }
+
+  static async fetchBytes(url: string, source?: MediaSource): Promise<ArrayBuffer> {
+    const headers: rcp.RequestHeaders = {
+      'user-agent': 'PrismPlayer/1.0'
+    };
+    if (source) {
+      const auth = Formatters.buildBasicAuthHeader(source.username, source.password);
+      if (auth) {
+        headers['authorization'] = auth;
+      }
+    }
+    const req = new rcp.Request(url, 'GET', headers);
+    req.configuration = {
+      security: {
+        remoteValidation: source && source.allowInsecureTls ? 'skip' : 'system'
+      },
+      transfer: {
+        timeout: {
+          connectMs: 8000,
+          transferMs: 10000
+        }
+      }
+    };
+    const resp = await WebDavClient.getSession().fetch(req);
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw new Error(`HTTP ${resp.statusCode}`);
+    }
+    if (resp.body) {
+      return resp.body;
+    }
+    return new ArrayBuffer(0);
   }
 
   static async fetchText(url: string, source?: MediaSource): Promise<string> {

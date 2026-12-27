@@ -1,3 +1,4 @@
+import { AddMediaButton } from '../components/AddMediaButton';
 import { BreakpointType } from '../common/Constants';
 import { Layout } from '../common/Layout';
 import { MediaArtwork } from '../common/MediaArtwork';
@@ -10,15 +11,35 @@ import { RemoteSourceClient } from '../services/RemoteSourceClient';
 export struct SourcesView {
   @Param breakpoint: BreakpointType = 'sm';
   @Param contentWidth: number = 360;
-  @Param onOpenEditor: (editing: MediaSource | null) => void = () => {};
+  @Param onOpenEditor: (editing: MediaSource | null, cloud?: boolean) => void = () => {};
   @Param onBrowseSource: (source: MediaSource) => void = () => {};
   @Param onRequestPro: () => void = () => {};
+  @Param onOpenWifiTransfer: () => void = () => {};
   @Param onPlayItem: (item: MediaItem, startPosMs: number) => void = () => {};
 
   @Local store: AppStore = AppStore.getInstance();
   @Local probeStatusMap: Record<string, string> = {};
   @Local probingSourceId: string = '';
   @Local refreshing: boolean = false;
+  private scanLabel(src: MediaSource): string {
+    const label = src.lastScannedAt ? '更新影库' : '扫描入库';
+    if (this.store.scanSourceId !== src.id) return label;
+    if (this.store.isScanning) return '扫描中';
+    return this.store.scanIssue !== 'none' ? '重试入库' : label;
+  }
+
+  private libraryStatus(src: MediaSource): string {
+    const count = this.store.sourceItemCount(src.id);
+    if (this.store.scanSourceId === src.id) {
+      if (this.store.isScanning) return `影库已有 ${count} 项 · 正在扫描`;
+      if (this.store.scanIssue === 'failed') return `影库已有 ${count} 项 · 扫描失败`;
+      if (this.store.scanIssue === 'partial') return `影库已有 ${count} 项 · 仅完成部分扫描`;
+      if (this.store.scanIssue === 'empty') return `影库已有 ${count} 项 · 本次未找到影音`;
+    }
+    if (src.type === 'local' && !src.rootPath) return '支持视频 / 音乐 / 字幕';
+    return `${count} 项 · ${src.lastScannedAt > 0 ? '已扫描' : '未扫描'}`;
+  }
+
   private async runQuickProbe(src: MediaSource): Promise<void> {
     this.probingSourceId = src.id;
     const next: Record<string, string> = {};
@@ -92,51 +113,14 @@ export struct SourcesView {
             .layoutWeight(1)
             .alignSelf(ItemAlign.Start)
 
-          Button() {
-            Row({ space: 5 }) {
-              SymbolGlyph($r('sys.symbol.plus'))
-                .fontSize(14)
-                .fontColor([Color.White])
-              Text('添加片源')
-                .fontSize(13)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Color.White)
-            }
-          }
-          .height(38)
-          .padding({ left: 13, right: 15 })
-          .backgroundColor($r('app.color.accent_blue'))
-          .borderRadius(10)
-          .bindMenu([
-            {
-              value: '添加 NAS / 网盘',
-              action: () => {
-                if (!this.store.canAddSource()) {
-                  this.onRequestPro();
-                  return;
-                }
-                this.onOpenEditor(null);
-              }
+          AddMediaButton({
+            onConnect: (cloud: boolean) => {
+              if (!this.store.canAddSource()) { this.onRequestPro(); return; }
+              this.onOpenEditor(null, cloud);
             },
-            {
-              value: '粘贴视频链接',
-              action: () => {
-                this.getUIContext().getRouter().pushUrl({ url: 'pages/OnlineMediaPage' });
-              }
-            },
-            {
-              value: '从相册导入视频',
-              action: () => { this.store.importFromGallery(); }
-            },
-            {
-              value: '导入文件（视频 / 音乐）',
-              action: () => { this.store.importLocalVideos(); }
-            },
-            {
-              value: '添加本机视频 / 文件夹',
-              action: () => { this.store.pickLocalMedia(); }
-            }
-          ], appMenuOptions())
+            onLink: () => { this.getUIContext().getRouter().pushUrl({ url: 'pages/OnlineMediaPage' }); },
+            onTransfer: () => this.onOpenWifiTransfer()
+          })
         }
         .padding({
           left: Layout.gutter(this.breakpoint),
@@ -152,13 +136,16 @@ export struct SourcesView {
           Row({ space: 8 }) {
             if (this.store.isScanning) {
               LoadingProgress().width(16).height(16).color($r('app.color.accent_blue'))
+            } else if (this.store.scanIssue !== 'none') {
+              SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(16)
+                .fontColor([this.store.scanIssue === 'failed' ? $r('app.color.danger') : $r('app.color.warning')])
             } else {
               SymbolGlyph($r('sys.symbol.checkmark_circle_fill')).fontSize(15).fontColor([$r('app.color.success')])
             }
             Text(this.store.scanStatusText)
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))
-              .maxLines(1)
+              .maxLines(3)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
           }
@@ -180,34 +167,25 @@ export struct SourcesView {
               .fontColor($r('app.color.text_body_muted'))
               .textAlign(TextAlign.Center)
 
-            Row({ space: 10 }) {
-              Button() {
-                Row({ space: 6 }) {
-                  SymbolGlyph($r('sys.symbol.plus')).fontSize(14).fontColor([Color.White])
-                  Text('连接 NAS / Alist').fontSize(13).fontWeight(FontWeight.Bold).fontColor(Color.White)
-                }
-              }
-              .height(40)
-              .padding({ left: 18, right: 18 })
-              .backgroundColor($r('app.color.accent_blue'))
-              .borderRadius(10)
+            Button('连接 NAS / 网盘')
+              .width('100%').height(44).fontSize(15).fontColor(Color.White)
+              .backgroundColor($r('app.color.accent_blue')).borderRadius(12)
               .onClick(() => this.onOpenEditor(null))
-
+            Row({ space: 10 }) {
+              Button('Wi-Fi 传片')
+                .layoutWeight(1).height(44).fontSize(13).fontColor($r('app.color.text_primary'))
+                .backgroundColor($r('app.color.bg_secondary')).borderRadius(12)
+                .onClick(() => this.onOpenWifiTransfer())
               Button('添加本机视频')
-                .height(40)
-                .padding({ left: 16, right: 16 })
-                .fontSize(13)
-                .fontColor($r('app.color.text_primary'))
-                .backgroundColor($r('app.color.bg_secondary'))
-                .borderRadius(10)
-                .border({ width: 0.7, color: $r('app.color.fill_strong') })
+                .layoutWeight(1).height(44).fontSize(13).fontColor($r('app.color.text_primary'))
+                .backgroundColor($r('app.color.bg_secondary')).borderRadius(12)
                 .onClick(() => { this.store.pickLocalMedia(); })
-            }
+            }.width('100%')
           }
           .width('100%')
           .constraintSize({ maxWidth: 640 })
           .alignSelf(ItemAlign.Center)
-          .padding(32)
+          .padding(20)
           .borderRadius(16)
           .backgroundColor($r('app.color.bg_elevated'))
           .border({ width: 0.8, color: $r('app.color.fill_strong') })
@@ -251,16 +229,12 @@ export struct SourcesView {
                       .fontColor($r('app.color.text_body_muted'))
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(
-                      this.probeStatusMap[src.id]
-                        ? this.probeStatusMap[src.id]
-                        : (src.type === 'local' && !src.rootPath
-                          ? '支持视频 / 音乐 / 字幕'
-                          : `${this.store.sourceItemCount(src.id)} 项 · ${src.lastScannedAt > 0 ? (src.type === 'local' ? '已索引' : '已同步') : '未扫描'}`)
-                    )
+                    Text(this.store.scanSourceId === src.id && (this.store.isScanning || this.store.scanIssue !== 'none')
+                      ? this.libraryStatus(src) : (this.probeStatusMap[src.id] || this.libraryStatus(src)))
                       .fontSize(11)
                       .fontColor(
-                        this.probeStatusMap[src.id]?.startsWith('✓')
+                        this.store.scanSourceId === src.id && this.store.scanIssue !== 'none' ? $r('app.color.warning')
+                          : this.probeStatusMap[src.id]?.startsWith('✓')
                           ? $r('app.color.success')
                           : (this.probeStatusMap[src.id]?.startsWith('✕') ? $r('app.color.danger') : $r('app.color.text_secondary'))
                       )
@@ -295,7 +269,7 @@ export struct SourcesView {
                     Button() {
                       Row({ space: 5 }) {
                         SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(13).fontColor([$r('app.color.text_primary')])
-                        Text(this.store.isScanning ? '扫描中...' : '扫描').fontSize(12).fontColor($r('app.color.text_primary'))
+                        Text(this.scanLabel(src)).fontSize(12).fontColor($r('app.color.text_primary'))
                       }
                     }
                     .height(34)
@@ -319,8 +293,8 @@ export struct SourcesView {
                   .backgroundColor($r('app.color.bg_secondary'))
                   .bindMenu(src.type === 'local' ? [
                     {
-                      value: src.rootPath ? '更换本机文件夹' : '添加本机视频 / 文件夹',
-                      action: () => { this.store.pickLocalMedia(); }
+                      value: src.rootPath ? '更换本机文件夹' : '关联本机文件夹',
+                      action: () => { this.store.importLocalFolder(); }
                     },
                     {
                       value: this.probingSourceId === src.id ? '检测中...' : '检测授权是否有效',
@@ -377,7 +351,7 @@ export struct SourcesView {
       })
       .width('100%')
       .constraintSize({ maxWidth: Layout.contentMax(this.breakpoint) + Layout.gutter(this.breakpoint) * 2 })
-    }.edgeEffect(EdgeEffect.Spring)
+    }.edgeEffect(EdgeEffect.None)
     .width('100%')
     .height('100%')
     .align(Alignment.Top)
@@ -387,7 +361,12 @@ export struct SourcesView {
     .width('100%')
     .onRefreshing(async () => {
       this.refreshing = true;
+      const started = Date.now();
       await this.store.reloadAllData();
+      const elapsed = Date.now() - started;
+      if (elapsed < 260) {
+        await new Promise<void>(resolve => setTimeout(resolve, 260 - elapsed));
+      }
       this.refreshing = false;
     })
     }

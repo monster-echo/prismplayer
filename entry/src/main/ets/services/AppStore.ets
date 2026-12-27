@@ -1,3 +1,4 @@
+import { TmdbCandidate } from '../common/Types';
 import { common } from '@kit.AbilityKit';
 import { promptAction } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -5,6 +6,7 @@ import { fileIo as fs, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import prismNative from 'libprismplayer.so';
 import { AppConstants, BreakpointType } from '../common/Constants';
+import { LibraryScan } from '../common/LibraryScan';
 import { Formatters } from '../common/Formatters';
 import { ThemeManager } from '../common/ThemeManager';
 import {
@@ -12,6 +14,7 @@ import {
   HiddenFolderRule,
   MediaItem,
   MediaSource,
+  MovieVersionGroup,
   MusicAlbum,
   PlayerLaunchParams,
   ProTier,
@@ -44,7 +47,7 @@ import { NfoMetadata, NfoParser } from './NfoParser';
 import { PlexClient } from './PlexClient';
 import { RemoteSourceClient } from './RemoteSourceClient';
 import { SubtitleStore } from './SubtitleStore';
-import { TmdbCandidate, TmdbScraper } from './TmdbScraper';
+import { TmdbScraper } from './TmdbScraper';
 import { WebDavClient } from './WebDavClient';
 import { YouTubeClient } from './YouTubeClient';
 
@@ -89,6 +92,8 @@ export class AppStore {
   private localProbeBudget: number = 0;
 
   @Trace initialized: boolean = false;
+  @Trace startupError: string = '';
+  retryStartup: () => void = () => {};
   @Trace privacyAccepted: boolean = false;
   @Trace settings: AppSettings = {
     themeMode: 'system',
@@ -117,8 +122,15 @@ export class AppStore {
   @Trace hiddenFolders: HiddenFolderRule[] = [];
   @Trace vaultEntries: VaultEntry[] = [];
   @Trace vaultUnlocked: boolean = false;
+  @Trace posterStatus: string = '';
+  @Trace repairingPosters: boolean = false;
+  private scanIndex: Map<string, MediaItem> = new Map<string, MediaItem>();
+  private scanSkipped: number = 0;
   @Trace isScanning: boolean = false;
   @Trace scanStatusText: string = '';
+  @Trace scanSourceId: string = '';
+  @Trace scanIssue: 'none' | 'empty' | 'partial' | 'failed' = 'none';
+  private skippedDirectories: number = 0;
   @Trace proxyPort: number = 0;
   @Trace pendingLaunchItem: MediaItem | null = null;
   /** 卡片 / 快捷方式 / 分享链接 / 系统菜单唤起播放时，等待 UI 侧接手的请求。 */
@@ -140,7 +152,15 @@ export class AppStore {
     return this.settings.proTier !== 'free';
   }
 
+  startupFailed(message: string): void {
+    this.initialized = false;
+    this.startupError = /corrupt|数据库损坏/i.test(message)
+      ? '系统报告影库数据库损坏，暂时无法读取。重试会重新打开影库，不会清空数据。'
+      : '暂时无法加载影库，请检查设备可用空间后重试。';
+  }
+
   async init(context: common.UIAbilityContext): Promise<void> {
+    this.startupError = '';
     this.context = context;
     await this.db.init(context);
     this.settings = await this.db.loadSettings();
@@ -176,6 +196,8 @@ export class AppStore {
     };
     await this.db.saveSettings(this.settings);
     await this.bootstrapAfterConsent();
+    // 升级后首次确认新版隐私政策时，已有影库也能补图，无需进入设置。
+    this.repairPosters().catch(() => {});
   }
 
   private async bootstrapAfterConsent(): Promise<void> {
@@ -313,11 +335,28 @@ export class AppStore {
   }
 
   async reloadAllData(): Promise<void> {
-    this.sources = await this.db.listSources();
-    this.mediaItems = await this.db.listMediaItems();
-    this.watchHistory = await this.db.listWatchHistory();
-    this.hiddenFolders = await this.db.listHiddenFolders();
-    this.vaultEntries = await this.db.listVaultEntries();
+    const results = await Promise.all([
+      this.db.listSources(),
+      this.db.listMediaItems(),
+      this.db.listWatchHistory(),
+      this.db.listHiddenFolders(),
+      this.db.listVaultEntries()
+    ]);
+    // 同一同步微任务内批量赋值，让 ArkUI V2 合并为单次刷新，避免连续 5 次全树重绘导致下拉刷新卡顿
+    this.sources = results[0];
+    this.mediaItems = results[1];
+    const byId = new Map<string, MediaItem>();
+    for (const movie of this.mediaItems) byId.set(movie.id, movie);
+    for (const rec of results[2]) {
+      const movie = byId.get(rec.itemId);
+      if (movie) {
+        rec.posterUrl = movie.posterUrl;
+        rec.title = movie.title;
+      }
+    }
+    this.watchHistory = results[2];
+    this.hiddenFolders = results[3];
+    this.vaultEntries = results[4];
     if (!this.vaultMigrated) {
       this.vaultMigrated = true;
       await this.migrateFolderRulesToVault();
@@ -541,16 +580,29 @@ export class AppStore {
     return this.isPathRuleHidden(sourceId, remotePath);
   }
 
+  private cachedVisibleMediaRef: MediaItem[] | null = null;
+  private cachedVisibleHiddenRef: HiddenFolderRule[] | null = null;
+  private cachedVisibleVaultRef: VaultEntry[] | null = null;
+  private cachedVisibleUnlocked: boolean = false;
+  private cachedVisibleMedia: MediaItem[] = [];
+
   getVisibleMediaItems(): MediaItem[] {
-    if (this.vaultUnlocked) {
-      return this.mediaItems;
+    if (
+      this.cachedVisibleMediaRef === this.mediaItems &&
+      this.cachedVisibleHiddenRef === this.hiddenFolders &&
+      this.cachedVisibleVaultRef === this.vaultEntries &&
+      this.cachedVisibleUnlocked === this.vaultUnlocked
+    ) {
+      return this.cachedVisibleMedia;
     }
-    if (this.hiddenFolders.length === 0 && this.vaultEntries.length === 0) {
-      return this.mediaItems;
-    }
-    return this.mediaItems.filter(it =>
-      !this.shouldConcealPath(it.sourceId, it.remotePath) && !this.isContentVaultHidden(it)
-    );
+    const result = this.mediaItems.filter(it => !LibraryScan.legacyExtra(it) &&
+      (this.vaultUnlocked || (!this.shouldConcealPath(it.sourceId, it.remotePath) && !this.isContentVaultHidden(it))));
+    this.cachedVisibleMediaRef = this.mediaItems;
+    this.cachedVisibleHiddenRef = this.hiddenFolders;
+    this.cachedVisibleVaultRef = this.vaultEntries;
+    this.cachedVisibleUnlocked = this.vaultUnlocked;
+    this.cachedVisibleMedia = result;
+    return result;
   }
 
   getHiddenMediaItems(): MediaItem[] {
@@ -664,14 +716,39 @@ export class AppStore {
     return nextFav;
   }
 
+  private cachedVisibleHistoryRef: WatchHistoryRecord[] | null = null;
+  private cachedVisibleHistoryMediaRef: MediaItem[] | null = null;
+  private cachedVisibleHistoryHiddenRef: HiddenFolderRule[] | null = null;
+  private cachedVisibleHistoryVaultRef: VaultEntry[] | null = null;
+  private cachedVisibleHistoryUnlocked: boolean = false;
+  private cachedVisibleHistory: WatchHistoryRecord[] = [];
+
   getVisibleWatchHistory(): WatchHistoryRecord[] {
+    if (
+      this.cachedVisibleHistoryRef === this.watchHistory &&
+      this.cachedVisibleHistoryMediaRef === this.mediaItems &&
+      this.cachedVisibleHistoryHiddenRef === this.hiddenFolders &&
+      this.cachedVisibleHistoryVaultRef === this.vaultEntries &&
+      this.cachedVisibleHistoryUnlocked === this.vaultUnlocked
+    ) {
+      return this.cachedVisibleHistory;
+    }
     const videoHistory = this.watchHistory.filter(h => !this.isTrackItemId(h.itemId));
+    let result: WatchHistoryRecord[];
     if (this.vaultUnlocked || (this.hiddenFolders.length === 0 && this.vaultEntries.length === 0)) {
       const existing = new Set<string>(this.mediaItems.map(m => m.id));
-      return videoHistory.filter(h => existing.has(h.itemId));
+      result = videoHistory.filter(h => existing.has(h.itemId));
+    } else {
+      const visibleIds = new Set<string>(this.getVisibleMediaItems().map(m => m.id));
+      result = videoHistory.filter(h => visibleIds.has(h.itemId));
     }
-    const visibleIds = new Set<string>(this.getVisibleMediaItems().map(m => m.id));
-    return videoHistory.filter(h => visibleIds.has(h.itemId));
+    this.cachedVisibleHistoryRef = this.watchHistory;
+    this.cachedVisibleHistoryMediaRef = this.mediaItems;
+    this.cachedVisibleHistoryHiddenRef = this.hiddenFolders;
+    this.cachedVisibleHistoryVaultRef = this.vaultEntries;
+    this.cachedVisibleHistoryUnlocked = this.vaultUnlocked;
+    this.cachedVisibleHistory = result;
+    return result;
   }
 
   /** 音乐历史不进入「最近观看 / 继续观看」与桌面卡片，视频链路只认视频。 */
@@ -912,6 +989,11 @@ export class AppStore {
     }
     await this.removeSubtitleFiles(ids);
     await this.db.deleteSource(sourceId);
+    if (this.scanSourceId === sourceId) {
+      this.scanSourceId = '';
+      this.scanIssue = 'none';
+      this.scanStatusText = '';
+    }
     await this.reloadAllData();
   }
 
@@ -932,28 +1014,52 @@ export class AppStore {
     await this.db.clearSourceMediaItems(sourceId);
     if (ids.length > 0) await this.db.deleteWatchHistoryItems(ids);
     await this.reloadAllData();
+    this.scanIssue = 'none';
+    this.scanSourceId = '';
     this.scanStatusText = '已清理该片源本地影库索引';
   }
 
   sourceItemCount(sourceId: string): number {
     let count = 0;
     for (let i = 0; i < this.mediaItems.length; i++) {
-      if (this.mediaItems[i].sourceId === sourceId) count++;
+      if (this.mediaItems[i].sourceId === sourceId && !LibraryScan.legacyExtra(this.mediaItems[i])) count++;
     }
     return count;
   }
 
   async scanSource(source: MediaSource): Promise<number> {
-    if (source.type === 'local') {
-      return await this.scanLocalSource(source);
+    if (this.isScanning) return 0;
+    this.scanSourceId = source.id;
+    this.scanIssue = 'none';
+    this.skippedDirectories = 0;
+    this.scanSkipped = 0;
+    this.scanIndex.clear();
+    for (const item of this.mediaItems) {
+      if (item.sourceId === source.id) this.scanIndex.set(item.id, item);
     }
     this.isScanning = true;
     this.scanStatusText = `正在连接 ${source.name}...`;
     this.localProbeBudget = 800;
     const discovered: MediaItem[] = [];
     const maxItems = 100000;
+    let saving = false;
     try {
-      if (source.type === 'plex') {
+      if (source.type === 'local') {
+        const root = source.rootPath;
+        if (!root) {
+          this.scanIssue = 'failed';
+          this.scanStatusText = '请先选择本机文件夹';
+          return 0;
+        }
+        // 冷启动时要先恢复持久授权，再检查目录。
+        await LocalAccess.activate([root]);
+        if (!(await LocalFileClient.isDirectory(root))) {
+          this.scanIssue = 'failed';
+          this.scanStatusText = '无法访问本机文件夹，请在片源菜单中重新选择';
+          return 0;
+        }
+        await this.walkRemoteDir(source, root, 0, discovered);
+      } else if (source.type === 'plex') {
         this.scanStatusText = `正在同步 Plex 媒体库...`;
         const plexItems = await PlexClient.scanLibraryItems(source, maxItems);
         for (let i = 0; i < plexItems.length; i++) discovered.push(plexItems[i]);
@@ -980,59 +1086,65 @@ export class AppStore {
       } else {
         await this.walkRemoteDir(source, source.rootPath || '/', 0, discovered);
       }
-      if (discovered.length > 0) {
-        await this.db.upsertMediaItems(discovered);
+      saving = true;
+      const changes: MediaItem[] = [];
+      let added = 0;
+      const current = new Map<string, MediaItem>();
+      for (const it of this.mediaItems) {
+        if (it.sourceId === source.id) current.set(it.id, it);
       }
+      for (const it of discovered) {
+        if (this.scanIndex.get(it.id) === it) continue;
+        const old = current.get(it.id);
+        if (old) {
+          LibraryScan.retain(it, old);
+          if (!this.posterAvailable(it.posterUrl)) it.posterUrl = '';
+        } else {
+          added++;
+        }
+        changes.push(it);
+      }
+      if (!this.sources.some(src => src.id === source.id)) return 0;
+      if (changes.length) await this.db.upsertMediaItems(changes);
       source.lastScannedAt = Date.now();
       await this.db.upsertSource(source);
       await this.reloadAllData();
-      this.scanStatusText = `扫描完成：共入库 ${discovered.length} 部媒体`;
+      if (this.skippedDirectories > 0 || discovered.length >= maxItems) {
+        this.scanIssue = 'partial';
+        this.scanStatusText = this.skippedDirectories > 0
+          ? `已识别 ${discovered.length} 项，跳过 ${this.skippedDirectories} 个目录。请检查权限或缩小扫描范围`
+          : `已识别 ${discovered.length} 项，达到扫描上限。可分目录添加`;
+      } else if (discovered.length === 0) {
+        this.scanIssue = 'empty';
+        this.scanStatusText = '未找到可入库的影音文件，请浏览片源并核对所选目录';
+      } else {
+        const updated = changes.length - added;
+        this.scanStatusText = `共 ${discovered.length} 项 · 新增 ${added} · 更新 ${updated}` +
+          (this.scanSkipped ? ` · 已忽略 ${this.scanSkipped} 项` : '');
+      }
+      if (source.type === 'local') await this.backfillLocalPosters(20).catch(() => {});
       return discovered.length;
-    } catch (e) {
-      this.scanStatusText = `扫描异常：${e instanceof Error ? e.message : String(e)}`;
+    } catch (_e) {
+      this.scanIssue = 'failed';
+      this.scanStatusText = saving ? '影库更新失败，请检查可用空间后重试'
+        : (source.type === 'local' ? '无法扫描本机文件夹，请重新选择目录'
+          : '无法读取片源，请检查连接地址、网络和访问权限后重试');
       return 0;
     } finally {
       this.isScanning = false;
+      this.scanIndex.clear();
+      if (saving && (this.scanIssue === 'none' || this.scanIssue === 'partial')) {
+        this.repairPosters(source.id).catch(() => {});
+      }
     }
   }
 
-  /**
-   * 本机片源扫描：复用远端目录遍历，只是数据来自已授权目录。
-   * 没有根目录时明确提示，而不是静默返回 0。
-   */
-  private async scanLocalSource(source: MediaSource): Promise<number> {
-    const root = source.rootPath || '';
-    if (!root) {
-      this.scanStatusText = '还没有选择本机文件夹';
-      return 0;
-    }
-    // 先激活持久授权再校验，避免冷启动时 activate 还没完成就误判失效
-    await LocalAccess.activate([root]);
-    // 授权失效或历史版本存进了文件 URI 时，明确提示重新选择，而不是报「入库 0 项」
-    if (!(await LocalFileClient.isDirectory(root))) {
-      this.scanStatusText = '本机文件夹不可访问，请在片源管理里重新选择';
-      return 0;
-    }
-    this.isScanning = true;
-    this.localProbeBudget = 800;
-    this.scanStatusText = '正在扫描本机目录...';
-    const discovered: MediaItem[] = [];
+  private posterAvailable(url: string): boolean {
+    if (!url.startsWith('file://')) return true;
     try {
-      await this.walkRemoteDir(source, root, 0, discovered);
-      if (discovered.length > 0) {
-        await this.db.upsertMediaItems(discovered);
-      }
-      source.lastScannedAt = Date.now();
-      await this.db.upsertSource(source);
-      await this.reloadAllData();
-      this.scanStatusText = `扫描完成：本机入库 ${discovered.length} 项`;
-      await this.backfillLocalPosters(20);
-      return discovered.length;
-    } catch (e) {
-      this.scanStatusText = `本机扫描失败：${e instanceof Error ? e.message : String(e)}`;
-      return 0;
-    } finally {
-      this.isScanning = false;
+      return fs.statSync(url.substring(7)).size > 0;
+    } catch (_err) {
+      return false;
     }
   }
 
@@ -1079,51 +1191,84 @@ export class AppStore {
     out: MediaItem[]
   ): Promise<void> {
     const maxDepth = source.type === 'local' ? 6 : 4;
-    if (depth > maxDepth || out.length >= 6000) return;
-    this.scanStatusText = `正在扫描 ${dirPath}`;
+    if (depth > maxDepth || out.length >= 6000) {
+      this.skippedDirectories++;
+      return;
+    }
+    this.scanStatusText = `正在扫描 ${source.name} · 已找到 ${out.length} 项`;
     let entries: RemoteFileEntry[] = [];
     try {
       entries = await RemoteSourceClient.listDirectory(source, dirPath);
     } catch (_e) {
+      if (depth === 0) throw new Error('无法读取片源根目录');
+      this.skippedDirectories++;
       return;
     }
 
-    const subtitleEntries: RemoteFileEntry[] = []; // kept: dir-level NFO scan below also iterates entries
-    let dirNfoXml = '';
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
-      if (e.isSubtitle) {
-        subtitleEntries.push(e);
-      } else if (!e.isDirectory && e.name.toLowerCase() === 'tvshow.nfo') {
-        dirNfoXml = await RemoteSourceClient.fetchText(e.fullUrl, source).catch(() => '');
+    const subtitleEntries = entries.some(e => e.isVideo)
+      ? await RemoteSourceClient.subtitleEntries(source, entries) : entries;
+    const sharedStamp = LibraryScan.sidecarStamp(subtitleEntries);
+    const nfos = new Map<string, RemoteFileEntry>();
+    for (const entry of entries) {
+      if (!entry.isDirectory && entry.name.toLowerCase().endsWith('.nfo')) {
+        nfos.set(entry.name.toLowerCase(), entry);
       }
     }
-    const seriesNfo = dirNfoXml ? NfoParser.parse(dirNfoXml) : null;
+    const seriesEntry = nfos.get('tvshow.nfo');
+    const singleVideo = entries.filter(x => x.isVideo && !LibraryScan.skipFile(x)).length === 1;
+    let seriesNfo: NfoMetadata | null = null;
+    let seriesRead = false;
 
-    for (let i = 0; i < entries.length; i++) {
-      const e = entries[i];
+    for (const e of entries) {
+      if (out.length >= 6000) {
+        this.skippedDirectories++;
+        return;
+      }
       if (e.isDirectory) {
+        if (LibraryScan.skipDirectory(e.name)) {
+          this.scanSkipped++;
+          continue;
+        }
         await this.walkRemoteDir(source, e.path, depth + 1, out);
         continue;
       }
-      if (e.isAudio) {
-        out.push(await this.buildTrackItem(source, e, dirPath, entries));
+      if (!e.isVideo && !e.isAudio) continue;
+      if (LibraryScan.skipFile(e)) {
+        this.scanSkipped++;
         continue;
       }
-      if (!e.isVideo) continue;
+      const id = e.isAudio ? `track_${source.id}_${e.path}` :
+        (source.type === 'local' ? `local_${e.path}` : `${source.id}_${e.path}`);
+      const baseLower = Formatters.stripExtension(e.name).toLowerCase();
+      const nfoEntry = nfos.get(baseLower + '.nfo') || (singleVideo ? nfos.get('movie.nfo') : undefined);
+      const stamp = LibraryScan.signature(e) + (singleVideo ? 'single' : 'multi') + sharedStamp +
+        (seriesEntry ? LibraryScan.signature(seriesEntry) : '') + (nfoEntry ? LibraryScan.signature(nfoEntry) : '');
+      const old = this.scanIndex.get(id);
+      if (old && old.scanStamp === stamp && old.streamUrl === e.fullUrl && this.posterAvailable(old.posterUrl)) {
+        out.push(old);
+        continue;
+      }
+      if (e.isAudio) {
+        const track = await this.buildTrackItem(source, e, dirPath, entries);
+        track.scanStamp = stamp;
+        out.push(track);
+        continue;
+      }
 
       const parsed = Formatters.parseMediaFilename(e.name);
-      const matchedSubs = Formatters.matchSidecarSubtitles(entries, e.name);
-      const baseLower = Formatters.stripExtension(e.name).toLowerCase();
+      const matchedSubs = Formatters.matchSidecarSubtitles(subtitleEntries, e.name);
       const subtitleUrl = matchedSubs.length > 0 ? matchedSubs[0].url : '';
-
-      // Check matching .nfo file
+      if (seriesEntry && !seriesRead) {
+        seriesRead = true;
+        const xml = await RemoteSourceClient.fetchText(seriesEntry.fullUrl, source).catch(() => '');
+        if (xml) seriesNfo = NfoParser.parse(xml);
+      }
       let fileNfo: NfoMetadata | null = null;
-      const nfoEntry = entries.find(x => !x.isDirectory && x.name.toLowerCase() === `${baseLower}.nfo`);
       if (nfoEntry) {
         const xml = await RemoteSourceClient.fetchText(nfoEntry.fullUrl, source).catch(() => '');
-        fileNfo = NfoParser.parse(xml);
+        if (xml) fileNfo = NfoParser.parse(xml);
       }
+      let retry = (!!seriesEntry && !seriesNfo) || (!!nfoEntry && !fileNfo);
 
       const effectiveTitle = (fileNfo && fileNfo.title) ? fileNfo.title : parsed.cleanTitle;
       const seriesTitle = (seriesNfo && seriesNfo.title) ? seriesNfo.title : parsed.cleanTitle;
@@ -1131,9 +1276,8 @@ export class AppStore {
         ? `${source.id}_${seriesTitle.toLowerCase()}`
         : `${source.id}_${e.path}`;
 
-      let item: MediaItem = {
-        // 本机条目沿用历史 id（local_<uri>），避免与已导入的同一文件重复入库
-        id: source.type === 'local' ? `local_${e.path}` : `${source.id}_${e.path}`,
+      const item: MediaItem = {
+        id,
         sourceId: source.id,
         sourceType: source.type,
         remotePath: e.path,
@@ -1182,12 +1326,17 @@ export class AppStore {
         if (art) {
           const local = await LocalArtwork.materialize(this.context, source, art);
           if (local) item.posterUrl = local;
+          else retry = true;
         }
       }
 
-      if (this.settings.tmdbApiKey && !item.posterUrl) {
-        item = await TmdbScraper.enrichItem(item, this.settings);
+      // 旧版未记录手动匹配标记。已有线上资料且本次没有 NFO 时，保留过去的片名。
+      if (old && !old.scanStamp && !fileNfo && !seriesNfo && (old.tmdbId || old.posterUrl.startsWith('https://'))) {
+        item.title = old.title;
+        item.seriesTitle = old.seriesTitle;
+        item.year = old.year || item.year;
       }
+      item.scanStamp = retry ? '' : stamp;
       out.push(item);
     }
   }
@@ -1417,7 +1566,7 @@ export class AppStore {
     // 目录本身也要授权，否则子项即便持久化过，父目录不可达时仍会失败
     await LocalAccess.persist([dir].concat(files));
 
-    await this.scanLocalSource(source);
+    await this.scanSource(source);
     return this.mediaItems.filter(it => it.sourceId === source.id);
   }
 
@@ -1527,6 +1676,137 @@ export class AppStore {
     await this.reloadAllData();
   }
 
+  /** Wi-Fi 传片沙箱目录（落在 filesDir，不会被「清缓存」清掉）。 */
+  getWifiUploadsDir(): string {
+    if (!this.context) return '';
+    const dir = `${this.context.filesDir}/wifi_uploads`;
+    try {
+      fs.accessSync(dir);
+    } catch (_e) {
+      try {
+        fs.mkdirSync(dir, true);
+      } catch (_mkErr) {
+        // Ignore if created concurrently
+      }
+    }
+    return dir;
+  }
+
+  /** 扫描 Wi-Fi 传片目录：新文件入库并自动匹配同目录外挂字幕，已删除文件同步清理索引。 */
+  async syncWifiUploads(): Promise<MediaItem[]> {
+    const dir = this.getWifiUploadsDir();
+    if (!dir) return [];
+    let names: string[] = [];
+    try {
+      names = fs.listFileSync(dir);
+    } catch (_e) {
+      return [];
+    }
+
+    const entries: RemoteFileEntry[] = [];
+    const alivePaths: Set<string> = new Set<string>();
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (!name || name.startsWith('.') || name.endsWith('.part')) continue;
+      const full = `${dir}/${name}`;
+      let size = 0;
+      let isDir = false;
+      try {
+        const st = fs.statSync(full);
+        isDir = st.isDirectory();
+        size = st.size;
+      } catch (_e) {
+        continue;
+      }
+      if (isDir) continue;
+      alivePaths.add(full);
+      entries.push({
+        name,
+        path: full,
+        fullUrl: full,
+        isDirectory: false,
+        size,
+        lastModified: '',
+        contentType: 'application/octet-stream',
+        isVideo: Formatters.isVideoFile(name),
+        isSubtitle: Formatters.isSubtitleFile(name),
+        isAudio: Formatters.isAudioFile(name),
+        isImage: Formatters.isImageFile(name)
+      });
+    }
+
+    const source = await this.ensureLocalSource();
+    const existingByPath: Map<string, MediaItem> = new Map<string, MediaItem>();
+    const staleIds: string[] = [];
+    for (let i = 0; i < this.mediaItems.length; i++) {
+      const it = this.mediaItems[i];
+      if (it.sourceId === source.id && it.remotePath.startsWith(`${dir}/`)) {
+        if (alivePaths.has(it.remotePath)) {
+          existingByPath.set(it.remotePath, it);
+        } else {
+          staleIds.push(it.id);
+        }
+      }
+    }
+
+    const toUpsert: MediaItem[] = [];
+    const result: MediaItem[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (!e.isVideo && !e.isAudio) continue;
+      const matchedSubs = e.isVideo ? Formatters.matchSidecarSubtitles(entries, e.name) : [];
+      const existing = existingByPath.get(e.path);
+      if (existing) {
+        if (e.isVideo && matchedSubs.length > 0 &&
+          (!existing.subtitleTracks || existing.subtitleTracks.length !== matchedSubs.length ||
+            existing.subtitleUrl !== matchedSubs[0].url)) {
+          existing.subtitleUrl = matchedSubs[0].url;
+          existing.subtitleTracks = matchedSubs;
+          toUpsert.push(existing);
+        }
+        result.push(existing);
+        continue;
+      }
+      const item = await this.buildLocalItem(e.path, e.name, source, false);
+      if (!item) continue;
+      if (matchedSubs.length > 0) {
+        item.subtitleUrl = matchedSubs[0].url;
+        item.subtitleTracks = matchedSubs;
+      }
+      toUpsert.push(item);
+      result.push(item);
+    }
+
+    if (staleIds.length > 0) {
+      await this.removeSubtitleFiles(staleIds);
+      await this.db.deleteMediaItems(staleIds);
+      await this.db.deleteWatchHistoryItems(staleIds);
+    }
+    if (toUpsert.length > 0) {
+      await this.db.upsertMediaItems(toUpsert);
+    }
+    if (staleIds.length > 0 || toUpsert.length > 0) {
+      await this.reloadAllData();
+      if (toUpsert.length > 0) {
+        this.backfillLocalPosters(12).catch(() => {});
+      }
+    }
+    return result;
+  }
+
+  /** 删除单个 Wi-Fi 传片文件并同步清理影库条目。 */
+  async deleteWifiUploadFile(fileName: string): Promise<void> {
+    const dir = this.getWifiUploadsDir();
+    if (!dir || !fileName || fileName.includes('/') || fileName.includes('\\')) return;
+    const full = `${dir}/${fileName}`;
+    try {
+      fs.unlinkSync(full);
+    } catch (_e) {
+      // File may already be deleted from browser
+    }
+    await this.syncWifiUploads();
+  }
+
   /** 启动时重新激活本机存储的持久授权，否则重启后条目与目录全变死链。 */
   async activateLocalPermissions(): Promise<void> {
     const uris: string[] = [];
@@ -1559,7 +1839,7 @@ export class AppStore {
     if (!source || !item.remotePath || item.remotePath.startsWith('/douyin/')) {
       return [];
     }
-    if (source.type === 'youtube' || source.type === 'douyin' || source.type === 'iptv' || source.type === 'local') {
+    if (source.type === 'youtube' || source.type === 'douyin' || source.type === 'iptv') {
       return [];
     }
     if (source.type === 'plex') {
@@ -1583,7 +1863,8 @@ export class AppStore {
       const slash = item.remotePath.lastIndexOf('/');
       const dirPath = slash > 0 ? item.remotePath.substring(0, slash) : '/';
       const entries = await RemoteSourceClient.listDirectory(source, dirPath);
-      const tracks = Formatters.matchSidecarSubtitles(entries, item.fileName || item.remotePath);
+      const candidates = await RemoteSourceClient.subtitleEntries(source, entries);
+      const tracks = Formatters.matchSidecarSubtitles(candidates, item.fileName || item.remotePath.split('/').pop() || '');
       if (tracks.length === 0) {
         return [];
       }
@@ -1667,6 +1948,8 @@ export class AppStore {
       const slash = entry.path.lastIndexOf('/');
       const dirPath = slash > 0 ? entry.path.substring(0, slash) : '/';
       const track = await this.buildTrackItem(source, entry, dirPath, []);
+      const previous = this.findMediaItemById(track.id);
+      if (previous) LibraryScan.retain(track, previous);
       await this.db.upsertMediaItems([track]);
       await this.reloadAllData();
       return track;
@@ -1735,12 +2018,92 @@ export class AppStore {
       subtitleUrl: siblingSubUrl,
       addedAt: Date.now()
     };
-    if (this.settings.tmdbApiKey && source.type !== 'iptv') {
-      item = await TmdbScraper.enrichItem(item, this.settings);
+    const old = this.findMediaItemById(item.id);
+    if (old) {
+      old.streamUrl = entry.fullUrl;
+      old.subtitleUrl = siblingSubUrl || old.subtitleUrl;
+      item = old;
     }
+    if (!item.scanStamp) item.scanStamp = 'explicit';
     await this.db.upsertMediaItems([item]);
     await this.reloadAllData();
+    this.repairPosters(source.id, item.id).catch(() => {});
     return item;
+  }
+
+  private posterAttempts: Map<string, number> = new Map<string, number>();
+
+  private canLookup(item: MediaItem): boolean {
+    return !!LibraryScan.query(item) && !this.isPathRuleHidden(item.sourceId, item.remotePath) &&
+      !this.isContentVaultHidden(item);
+  }
+
+  // 同剧只请求一次。串行、限速、失败冷却，扫描和播放都无需等待在线片库。
+  async repairPosters(sourceId: string = '', itemId: string = '', retry: boolean = false): Promise<void> {
+    if (this.repairingPosters || this.isScanning || !this.settings.privacyAccepted) return;
+    const groups = new Map<string, MediaItem[]>();
+    const key = this.settings.tmdbApiKey;
+    for (const item of this.mediaItems) {
+      if ((sourceId && sourceId !== item.sourceId) || (itemId && item.id !== itemId) || !this.canLookup(item)) continue;
+      const group = item.mediaType + ':' + LibraryScan.query(item).toLowerCase();
+      const rows = groups.get(group) || [];
+      rows.push(item);
+      groups.set(group, rows);
+    }
+    if (!groups.size) {
+      if (!sourceId) this.posterStatus = '没有待自动匹配的影片';
+      return;
+    }
+    this.repairingPosters = true;
+    let filled = 0;
+    let done = 0;
+    let misses = 0;
+    let dirty = false;
+    try {
+      // 新片优先。超过批量上限后，继续操作不会反复卡在同一批未命中片名上。
+      const names = Array.from(groups.keys()).sort((a, b) =>
+        (this.posterAttempts.get(a) || 0) - (this.posterAttempts.get(b) || 0));
+      for (const name of names) {
+        if (this.isScanning || key !== this.settings.tmdbApiKey) break;
+        const items = groups.get(name);
+        if (!items) continue;
+        const first = items.find(row => this.canLookup(row) && !!this.findMediaItemById(row.id));
+        if (!first) continue;
+        const until = this.posterAttempts.get(name) || 0;
+        if (!retry && until > Date.now()) continue;
+        this.posterAttempts.set(name, Date.now() + 3600000);
+        done++;
+        this.posterStatus = `正在匹配第 ${done} 个片名 · 已补 ${filled} 张`;
+        const hits = await TmdbScraper.searchCandidates(this.settings,
+          first.mediaType === 'episode' ? 'tv' : 'movie', LibraryScan.query(first));
+        if (this.isScanning || key !== this.settings.tmdbApiKey) break;
+        misses = hits.length ? 0 : misses + 1;
+        for (const row of items) {
+          const current = this.findMediaItemById(row.id);
+          if (!current || !this.canLookup(current) || this.isScanning) continue;
+          const match = LibraryScan.match(current, hits);
+          if (!match) continue;
+          const next = TmdbScraper.applyCandidate(current, this.settings, match);
+          await this.db.fillMissingPoster(next);
+          filled++;
+          dirty = true;
+        }
+        if (dirty && done % 5 === 0) {
+          await this.reloadAllData();
+          dirty = false;
+        }
+        if (misses >= 5 || done >= 40) break;
+        if (name !== names[names.length - 1]) await new Promise<void>(resolve => setTimeout(resolve, key ? 400 : 3500));
+      }
+      if (key !== this.settings.tmdbApiKey) return;
+      this.posterStatus = `已查询 ${done} 个片名 · 补全 ${filled} 张海报` +
+        (misses >= 5 ? ' · 连续无结果，稍后重试' : (done >= 40 ? ' · 可继续补全' : ''));
+    } catch (_err) {
+      this.posterStatus = '海报补全暂停，请稍后重试';
+    } finally {
+      this.repairingPosters = false;
+      if (dirty) await this.reloadAllData();
+    }
   }
 
   /** 刮削候选搜索（供详情页刮削面板逐条挑选）。 */
@@ -1751,8 +2114,22 @@ export class AppStore {
 
   /** 应用用户选中的刮削候选并持久化。 */
   async scrapeItemWithCandidate(item: MediaItem, cand: TmdbCandidate): Promise<MediaItem> {
-    const enriched = TmdbScraper.applyCandidate(item, this.settings, cand);
-    await this.db.upsertMediaItems([enriched]);
+    const current = this.findMediaItemById(item.id) || item;
+    const enriched = TmdbScraper.applyCandidate(current, this.settings, cand);
+    enriched.manualMetadata = true;
+    enriched.tmdbId = cand.tmdbId;
+    const updated: MediaItem[] = [enriched];
+    if (current.mediaType === 'episode' && current.seriesKey) {
+      for (const episode of this.mediaItems) {
+        if (episode.id === current.id || episode.seriesKey !== current.seriesKey ||
+          episode.mediaType !== 'episode' || episode.sourceId !== current.sourceId) continue;
+        const next = TmdbScraper.applyCandidate(episode, this.settings, cand);
+        next.manualMetadata = true;
+        next.tmdbId = cand.tmdbId;
+        updated.push(next);
+      }
+    }
+    await this.db.upsertMediaItems(updated);
     await this.reloadAllData();
     return enriched;
   }
@@ -1783,6 +2160,13 @@ export class AppStore {
 
   getHistoryForItem(itemId: string): WatchHistoryRecord | undefined {
     return this.watchHistory.find(h => h.itemId === itemId);
+  }
+
+  /** 只从可见剧集取播放队列，避免把私密或外部临时条目并入同名剧集。 */
+  visibleSeriesFor(item: MediaItem): SeriesGroup | undefined {
+    if (item.mediaType !== 'episode' || !item.seriesKey) return undefined;
+    return this.getSeriesGroups().find(group => group.seriesKey === item.seriesKey &&
+      group.episodes.some(ep => ep.id === item.id));
   }
 
   getSeriesGroups(): SeriesGroup[] {
@@ -1828,6 +2212,89 @@ export class AppStore {
     this.cachedSeriesUnlocked = this.vaultUnlocked;
     this.cachedSeriesGroups = groups;
     return groups;
+  }
+
+  // ---------------------------------------------------------------- 多版本影片聚合
+
+  private static normalizeMovieGroupTitle(title: string): string {
+    return (title || '')
+      .toLowerCase()
+      .replace(/[\s\-_.:：·•,，'’"“”()（）\[\]【】]+/g, '')
+      .trim();
+  }
+
+  private static movieVersionKey(item: MediaItem): string {
+    if (item.tmdbId > 0) {
+      return `tmdb:${item.tmdbId}`;
+    }
+    const normTitle = AppStore.normalizeMovieGroupTitle(item.title || item.originalTitle || item.fileName);
+    return `title:${normTitle}::${item.year || 0}`;
+  }
+
+  private static qualityScore(item: MediaItem): number {
+    const q = `${item.qualityTag || ''} ${item.fileName || ''}`.toUpperCase();
+    let score = 0;
+    if (q.includes('4K') || q.includes('2160')) score += 4000;
+    else if (q.includes('1080')) score += 2000;
+    else if (q.includes('720')) score += 1000;
+    if (q.includes('REMUX') || q.includes('BDMV') || q.includes('原盘')) score += 500;
+    if (q.includes('DV') || q.includes('HDR') || q.includes('杜比')) score += 200;
+    return score;
+  }
+
+  /** 按 TMDB ID 或归一化片名+年份聚合同一电影的多个清晰度/封装版本（遵守隐私保险库隐藏规则）。 */
+  getMovieVersionGroups(): MovieVersionGroup[] {
+    const visible = this.getVisibleMediaItems();
+    const map = new Map<string, MediaItem[]>();
+    for (let i = 0; i < visible.length; i++) {
+      const it = visible[i];
+      if (it.mediaType !== 'movie') continue;
+      const key = AppStore.movieVersionKey(it);
+      let list = map.get(key);
+      if (!list) {
+        list = [];
+        map.set(key, list);
+      }
+      list.push(it);
+    }
+    const groups: MovieVersionGroup[] = [];
+    map.forEach((versions: MediaItem[], groupKey: string) => {
+      versions.sort((a: MediaItem, b: MediaItem) => {
+        const qa = AppStore.qualityScore(a);
+        const qb = AppStore.qualityScore(b);
+        if (qa !== qb) return qb - qa;
+        return (b.fileSize || 0) - (a.fileSize || 0);
+      });
+      groups.push({
+        groupKey,
+        primaryItem: versions[0],
+        versions
+      });
+    });
+    return groups;
+  }
+
+  /** 返回指定电影条目的全部可用版本（含自身；遵循隐私保险库隐藏规则）。 */
+  getMediaVersions(itemId: string): MediaItem[] {
+    const visible = this.getVisibleMediaItems();
+    const target = visible.find((it: MediaItem) => it.id === itemId && it.mediaType === 'movie');
+    if (!target) return [];
+    const targetKey = AppStore.movieVersionKey(target);
+    const versions: MediaItem[] = [];
+    for (let i = 0; i < visible.length; i++) {
+      const it = visible[i];
+      if (it.mediaType !== 'movie') continue;
+      if (AppStore.movieVersionKey(it) === targetKey) {
+        versions.push(it);
+      }
+    }
+    versions.sort((a: MediaItem, b: MediaItem) => {
+      const qa = AppStore.qualityScore(a);
+      const qb = AppStore.qualityScore(b);
+      if (qa !== qb) return qb - qa;
+      return (b.fileSize || 0) - (a.fileSize || 0);
+    });
+    return versions;
   }
 
   // ---------------------------------------------------------------- 音乐库

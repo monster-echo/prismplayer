@@ -173,22 +173,23 @@ export struct SubtitleNavRow {
       .backgroundColor('#1A3B82F6')
       .justifyContent(FlexAlign.Center)
 
-      Text(this.title)
-        .fontSize(15)
-        .fontWeight(FontWeight.Medium)
-        .fontColor('#F8FAFC')
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-      if (this.value) {
-        Text(this.value)
-          .fontSize(11)
-          .fontColor('#9CA3AF')
+      Column({ space: 2 }) {
+        Text(this.title)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#F8FAFC')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .constraintSize({ maxWidth: 132 })
+        if (this.value) {
+          Text(this.value)
+            .fontSize(12)
+            .fontColor('#ADB9C9')
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
       }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
 
       Image($r('app.media.ic_chevron_right'))
         .width(16)

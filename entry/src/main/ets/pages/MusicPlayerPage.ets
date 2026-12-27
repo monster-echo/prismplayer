@@ -335,7 +335,7 @@ struct MusicPlayerPage {
 
                       Text(Formatters.formatDuration(track.durationMs))
                         .fontSize(10)
-                        .fontColor($r('app.color.text_muted'))
+                        .fontColor($r('app.color.text_body_muted'))
                     }
                     .width('100%')
                     .padding({ top: 8, bottom: 8, left: 10, right: 10 })

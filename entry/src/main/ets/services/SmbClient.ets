@@ -183,6 +183,7 @@ export class SmbClient {
         fullUrl: SmbClient.buildSmbUrl(parsed, e.path),
         isDirectory: e.isDirectory,
         size: e.size,
+        sizeKnown: e.size >= 0,
         lastModified: e.lastModifiedMs > 0 ? new Date(e.lastModifiedMs).toLocaleDateString() : '',
         contentType: isVid ? 'video/*' : (isSub ? 'text/plain' : 'application/octet-stream'),
         isVideo: isVid,

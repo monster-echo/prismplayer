@@ -234,6 +234,22 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
+  private startLibrary(): void {
+    const store = AppStore.getInstance();
+    this.storeReady = false;
+    store.init(this.context).then(() => {
+      this.storeReady = true;
+      this.flushing = false;
+      ThemeManager.applyMode(store.settings.themeMode);
+      this.flushIntents().catch(() => {
+        hilog.warn(DOMAIN, 'PrismAbility', 'Unable to process launch request');
+      });
+    }).catch((e: Error) => {
+      store.startupFailed(e.message);
+      hilog.error(DOMAIN, 'PrismAbility', 'AppStore init failed: %{public}s', e.message);
+    });
+  }
+
   private setupWindowStage(windowStage: window.WindowStage): void {
     ThemeManager.init(this.context.getApplicationContext(), null);
 
@@ -258,14 +274,8 @@ export default class EntryAbility extends UIAbility {
       }
     });
 
-    AppStore.getInstance().init(this.context).then(() => {
-      this.storeReady = true;
-      this.flushing = false;
-      ThemeManager.applyMode(AppStore.getInstance().settings.themeMode);
-      return this.flushIntents();
-    }).catch((e: Error) => {
-      hilog.error(DOMAIN, 'PrismAbility', 'AppStore init failed: %{public}s', e.message);
-    });
+    AppStore.getInstance().retryStartup = () => this.startLibrary();
+    this.startLibrary();
 
     // setColorMode 到资源限定词生效之间有一两帧延迟：轮询到实际生效后再 loadContent，
     // 否则用户会先看到浅色首帧再被刷成深色。启动窗口已是深色底，过渡无感。
@@ -297,6 +307,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    AppStore.getInstance().retryStartup = () => {};
     if (this.mainWindow) {
       try {
         this.mainWindow.off('windowSizeChange');

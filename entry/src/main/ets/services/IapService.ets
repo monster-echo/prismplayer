@@ -73,7 +73,7 @@ export const DEFAULT_IAP_PRODUCTS: IapProductDisplay[] = [
     priceText: '¥48',
     originalPriceText: '',
     badge: '主推方案',
-    description: '一次买断，永久解锁全部功能：无限片源、4K HDR、ASS 字幕，三端通用'
+    description: '一次买断，突破免费版 2 源上限，无限 NAS / 网盘片源，手机平板电脑三端通用'
   },
   {
     productId: AppConstants.IAP_PRO_FAMILY,
@@ -82,7 +82,7 @@ export const DEFAULT_IAP_PRODUCTS: IapProductDisplay[] = [
     priceText: '¥68',
     originalPriceText: '',
     badge: '家庭共享',
-    description: '一次买断，永久解锁全部功能，可通过华为家庭组与最多 5 位家人共享'
+    description: '一次买断，无限片源三端通用，可通过华为家庭组与最多 5 位家人共享'
   }
 ];
 

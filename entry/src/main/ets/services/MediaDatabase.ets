@@ -18,6 +18,9 @@ import {
 } from '../common/Types';
 import { CryptoVault } from './CryptoVault';
 
+// 旧版同意范围不包含默认联网补图，升级时复用首次启动的隐私说明。
+const PRIVACY_ACCEPTED_KEY: string = 'privacyAccepted_20261228';
+
 export class MediaDatabase {
   private rdb: relationalStore.RdbStore | null = null;
   private prefs: preferences.Preferences | null = null;
@@ -89,9 +92,24 @@ export class MediaDatabase {
         artist TEXT NOT NULL DEFAULT '',
         album TEXT NOT NULL DEFAULT '',
         track_no INTEGER NOT NULL DEFAULT 0,
+        scan_stamp TEXT NOT NULL DEFAULT '',
+        manual_metadata INTEGER NOT NULL DEFAULT 0,
         added_at INTEGER NOT NULL
       )
     `);
+    const columns = await this.rdb.querySql('PRAGMA table_info(media_items)');
+    const existing = new Set<string>();
+    try {
+      while (columns.goToNextRow()) existing.add(columns.getString(columns.getColumnIndex('name')));
+    } finally {
+      columns.close();
+    }
+    if (!existing.has('scan_stamp')) {
+      await this.rdb.executeSql("ALTER TABLE media_items ADD COLUMN scan_stamp TEXT NOT NULL DEFAULT ''");
+    }
+    if (!existing.has('manual_metadata')) {
+      await this.rdb.executeSql('ALTER TABLE media_items ADD COLUMN manual_metadata INTEGER NOT NULL DEFAULT 0');
+    }
     try {
       await this.rdb.executeSql(`ALTER TABLE media_items ADD COLUMN subtitle_tracks_json TEXT NOT NULL DEFAULT '[]'`);
     } catch (_e) {
@@ -221,7 +239,7 @@ export class MediaDatabase {
       subdlApiKey: await this.prefs.get('subdlApiKey', defaults.subdlApiKey) as string,
       burnSubMaskDefault: await this.prefs.get('burnSubMaskDefault', defaults.burnSubMaskDefault) as boolean,
       proTier: (await this.prefs.get('proTier', defaults.proTier) as string) as ProTier,
-      privacyAccepted: await this.prefs.get('privacyAccepted', defaults.privacyAccepted) as boolean,
+      privacyAccepted: await this.prefs.get(PRIVACY_ACCEPTED_KEY, defaults.privacyAccepted) as boolean,
       vaultPinCipher: await this.prefs.get('vaultPinCipher', '') as string
     };
   }
@@ -248,7 +266,7 @@ export class MediaDatabase {
     await this.prefs.put('subdlApiKey', settings.subdlApiKey);
     await this.prefs.put('burnSubMaskDefault', settings.burnSubMaskDefault);
     await this.prefs.put('proTier', settings.proTier);
-    await this.prefs.put('privacyAccepted', settings.privacyAccepted);
+    await this.prefs.put(PRIVACY_ACCEPTED_KEY, settings.privacyAccepted);
     await this.prefs.put('vaultPinCipher', settings.vaultPinCipher || '');
     await this.prefs.flush();
   }
@@ -478,6 +496,8 @@ export class MediaDatabase {
           durationMs: rs.getLong(rs.getColumnIndex('duration_ms')),
           subtitleUrl: rs.getString(rs.getColumnIndex('subtitle_url')),
           subtitleTracks: this.parseSubTracks(rs.getString(rs.getColumnIndex('subtitle_tracks_json'))),
+          scanStamp: rs.getString(rs.getColumnIndex('scan_stamp')),
+          manualMetadata: rs.getLong(rs.getColumnIndex('manual_metadata')) === 1,
           isFavorite: rs.getLong(rs.getColumnIndex('is_favorite')) === 1,
           artist: rs.getString(rs.getColumnIndex('artist')),
           album: rs.getString(rs.getColumnIndex('album')),
@@ -536,6 +556,8 @@ export class MediaDatabase {
         duration_ms: it.durationMs,
         subtitle_url: it.subtitleUrl,
         subtitle_tracks_json: JSON.stringify(it.subtitleTracks || []),
+        scan_stamp: it.scanStamp || '',
+        manual_metadata: it.manualMetadata ? 1 : 0,
         is_favorite: it.isFavorite ? 1 : 0,
         artist: it.artist || '',
         album: it.album || '',
@@ -544,6 +566,19 @@ export class MediaDatabase {
       };
       await this.rdb.insert('media_items', bucket, relationalStore.ConflictResolution.ON_CONFLICT_REPLACE);
     }
+  }
+
+  // 在线查询返回时，条目可能已改正、删除或重新扫描。只补仍为空的字段。
+  async fillMissingPoster(item: MediaItem): Promise<void> {
+    if (!this.rdb) return;
+    await this.rdb.executeSql(
+      "UPDATE media_items SET poster_url = ?, " +
+      "overview = CASE WHEN overview = '' THEN ? ELSE overview END, " +
+      "backdrop_url = CASE WHEN backdrop_url = '' THEN ? ELSE backdrop_url END, " +
+      "rating = CASE WHEN rating = 0 THEN ? ELSE rating END, " +
+      "tmdb_id = CASE WHEN tmdb_id = 0 THEN ? ELSE tmdb_id END " +
+      "WHERE id = ? AND manual_metadata = 0 AND poster_url = '' AND scan_stamp = ?",
+      [item.posterUrl, item.overview, item.backdropUrl, item.rating, item.tmdbId, item.id, item.scanStamp || '']);
   }
 
   async listWatchHistory(): Promise<WatchHistoryRecord[]> {

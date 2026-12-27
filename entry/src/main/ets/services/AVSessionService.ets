@@ -5,6 +5,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 
 export interface AVSessionCallbacks {
   onPlay: () => void;
+  onOutput?: (session: avSession.AVSession, state: avSession.ConnectionState, info: avSession.OutputDeviceInfo) => void;
   onPause: () => void;
   onSeek: (positionMs: number) => void;
   onNext?: () => void;
@@ -26,6 +27,16 @@ export class AVSessionService {
   private session: avSession.AVSession | null = null;
   private callbacks: AVSessionCallbacks | null = null;
   private launchReady: boolean = false;
+  private sessionGen: number = 0;
+  private startingPromise: Promise<void> | null = null;
+
+  private castReady: boolean = false;
+
+  canCast(): boolean { return this.castReady && this.session !== null; }
+
+  isActive(): boolean {
+    return this.session !== null;
+  }
 
   async startSession(
     context: common.UIAbilityContext,
@@ -38,45 +49,100 @@ export class AVSessionService {
     sessionTag: string = 'PrismPlayerSession',
     track: AVSessionTrackInfo = {}
   ): Promise<void> {
-    try {
-      if (!this.session) {
-        this.session = await avSession.createAVSession(context, sessionTag, sessionType);
-        // 命令回调只挂一次，切歌只换 callbacks；重复 on 会让一次“下一首”跳好几首
-        this.session.on('play', () => {
-          if (this.callbacks) this.callbacks.onPlay();
-        });
-        this.session.on('pause', () => {
-          if (this.callbacks) this.callbacks.onPause();
-        });
-        this.session.on('seek', (pos: number) => {
-          if (this.callbacks) this.callbacks.onSeek(pos);
-        });
-        this.bindOptionalCommands();
-        await this.session.activate();
-      }
-      this.callbacks = callbacks;
+    const gen = this.sessionGen;
+    while (this.startingPromise) {
+      await this.startingPromise;
+    }
+    if (gen !== this.sessionGen) {
+      return;
+    }
+    this.callbacks = callbacks;
 
-      const metadata: avSession.AVMetadata = {
-        assetId,
-        title,
-        subtitle,
-        artist: track.artist || '',
-        album: track.album || '',
-        duration: durationMs > 0 ? durationMs : 0,
-        previousAssetId: track.previousAssetId || '',
-        nextAssetId: track.nextAssetId || ''
-      };
-      if (track.mediaImage) {
-        metadata.mediaImage = track.mediaImage;
+    const run = async (): Promise<void> => {
+      try {
+        if (!this.session) {
+          const created = await avSession.createAVSession(context, sessionTag, sessionType);
+          if (gen !== this.sessionGen) {
+            await this.destroySessionRef(created);
+            return;
+          }
+          this.session = created;
+          // 命令回调只挂一次，切歌只换 callbacks；重复 on 会让一次“下一首”跳好几首
+          this.session.on('play', () => {
+            if (this.callbacks) this.callbacks.onPlay();
+          });
+          this.session.on('pause', () => {
+            if (this.callbacks) this.callbacks.onPause();
+          });
+          this.session.on('seek', (pos: number) => {
+            if (this.callbacks) this.callbacks.onSeek(pos);
+          });
+          this.bindOptionalCommands();
+          if (sessionType === 'video' && this.callbacks?.onOutput &&
+            canIUse('SystemCapability.Multimedia.AVSession.AVCast')) {
+            try {
+              created.on('outputDeviceChange', (state: avSession.ConnectionState, info: avSession.OutputDeviceInfo) => {
+                if (this.session === created) this.callbacks?.onOutput?.(created, state, info);
+              });
+              try { await created.setExtras({ requireAbilityList: ['url-cast'] }); } catch (_e) {}
+              if (this.session !== created || gen !== this.sessionGen) return;
+              this.castReady = true;
+            } catch (_err) { this.castReady = false; }
+          }
+          await this.session.activate();
+          if (gen !== this.sessionGen) {
+            const stale = this.session;
+            this.session = null;
+            this.launchReady = false;
+            await this.destroySessionRef(stale);
+            return;
+          }
+        }
+        if (!this.session || gen !== this.sessionGen) {
+          return;
+        }
+
+        const metadata: avSession.AVMetadata = {
+          assetId,
+          title,
+          subtitle,
+          artist: track.artist || '',
+          album: track.album || '',
+          duration: durationMs > 0 ? durationMs : 0,
+          previousAssetId: track.previousAssetId || '',
+          nextAssetId: track.nextAssetId || ''
+        };
+        if (sessionType === 'video' && this.castReady) {
+          metadata.filter = avSession.ProtocolType.TYPE_CAST_PLUS_STREAM | avSession.ProtocolType.TYPE_DLNA;
+        }
+        if (track.mediaImage) {
+          metadata.mediaImage = track.mediaImage;
+        }
+        await this.session.setAVMetadata(metadata);
+        if (!this.session || gen !== this.sessionGen) {
+          return;
+        }
+        await this.attachLaunchAbility(context, gen);
+        if (!this.session || gen !== this.sessionGen) {
+          return;
+        }
+        hilog.debug(0x0001, 'PrismAvSession', 'session ready tag=%{public}s type=%{public}s title=%{public}s',
+          sessionTag, sessionType, title);
+      } catch (e) {
+        const err = e as BusinessError;
+        hilog.warn(0x0001, 'PrismAvSession', 'session setup failed code=%{public}d msg=%{public}s',
+          err && err.code ? err.code : 0, err && err.message ? err.message : String(e));
       }
-      await this.session.setAVMetadata(metadata);
-      await this.attachLaunchAbility(context);
-      hilog.debug(0x0001, 'PrismAvSession', 'session ready tag=%{public}s type=%{public}s title=%{public}s',
-        sessionTag, sessionType, title);
-    } catch (e) {
-      const err = e as BusinessError;
-      hilog.warn(0x0001, 'PrismAvSession', 'session setup failed code=%{public}d msg=%{public}s',
-        err && err.code ? err.code : 0, err && err.message ? err.message : String(e));
+    };
+
+    const p = run();
+    this.startingPromise = p;
+    try {
+      await p;
+    } finally {
+      if (this.startingPromise === p) {
+        this.startingPromise = null;
+      }
     }
   }
 
@@ -107,8 +173,10 @@ export class AVSessionService {
   }
 
   /** 点通知/锁屏卡片回到播放器；只挂一次。 */
-  private async attachLaunchAbility(context: common.UIAbilityContext): Promise<void> {
-    if (this.launchReady || !this.session) return;
+  private async attachLaunchAbility(context: common.UIAbilityContext, expectedGen?: number): Promise<void> {
+    const targetSession = this.session;
+    if (this.launchReady || !targetSession) return;
+    if (expectedGen !== undefined && expectedGen !== this.sessionGen) return;
     try {
       const info: wantAgent.WantAgentInfo = {
         wants: [{
@@ -120,8 +188,13 @@ export class AVSessionService {
         wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
       };
       const agent = await wantAgent.getWantAgent(info);
-      await this.session.setLaunchAbility(agent);
-      this.launchReady = true;
+      if (this.session !== targetSession || (expectedGen !== undefined && expectedGen !== this.sessionGen)) {
+        return;
+      }
+      await targetSession.setLaunchAbility(agent);
+      if (this.session === targetSession && (expectedGen === undefined || expectedGen === this.sessionGen)) {
+        this.launchReady = true;
+      }
     } catch (_e) {
       // 媒体中心仍能控制播放，只是点击不跳转
     }
@@ -152,17 +225,24 @@ export class AVSessionService {
     }
   }
 
-  async release(): Promise<void> {
-    if (!this.session) return;
+  private async destroySessionRef(target: avSession.AVSession | null): Promise<void> {
+    if (!target) return;
     try {
-      await this.session.deactivate();
-      await this.session.destroy();
+      await target.deactivate();
+      await target.destroy();
     } catch (_e) {
       // Ignore cleanup errors
-    } finally {
-      this.session = null;
-      this.callbacks = null;
-      this.launchReady = false;
     }
+  }
+
+  async release(): Promise<void> {
+    this.sessionGen++;
+    this.castReady = false;
+    this.callbacks = null;
+    this.launchReady = false;
+    const current = this.session;
+    this.session = null;
+    if (!current) return;
+    await this.destroySessionRef(current);
   }
 }

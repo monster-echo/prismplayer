@@ -142,7 +142,7 @@ export class Formatters {
     const lower = (name || '').toLowerCase();
     let m = lower.match(/s(\d{1,2})[\s._-]*e(\d{1,3})/);
     if (m) return `s${parseInt(m[1], 10)}e${parseInt(m[2], 10)}`;
-    m = lower.match(/(\d{1,2})x(\d{1,3})/);
+    m = lower.match(/(?:^|[^0-9])(\d{1,2})x(\d{1,3})(?![0-9])/);
     if (m) return `s${parseInt(m[1], 10)}e${parseInt(m[2], 10)}`;
     m = lower.match(/(?:第\s*)?(\d{1,3})\s*集/);
     if (m) return `e${parseInt(m[1], 10)}`;
@@ -151,10 +151,53 @@ export class Formatters {
     return '';
   }
 
+  static subtitleFolder(name: string): boolean {
+    return /^(subs?|subtitles?|字幕|中文字幕|字幕文件)$/i.test(name.trim());
+  }
+
+  // Pair only adjacent IDX/SUB files from the same directory listing. Preserve original URLs and case.
+  static pairVobSub(entries: RemoteFileEntry[]): void {
+    const binary = new Map<string, string>();
+    for (const entry of entries) {
+      if (!entry.isDirectory && /\.sub$/i.test(entry.name) && entry.size > 0) {
+        binary.set(entry.name.slice(0, -4).toLowerCase(), entry.fullUrl);
+      }
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory || !/\.idx$/i.test(entry.name) || entry.size <= 0) continue;
+      const url = binary.get(entry.name.slice(0, -4).toLowerCase());
+      if (url) {
+        entry.isSubtitle = true;
+        entry.pairedUrl = url;
+      }
+    }
+  }
+
+  private static isLanguageName(stem: string): boolean {
+    const language = stem.replace(/[\s._-]*(?:\(sdh\)|\[sdh\])/gi, '')
+      .replace(/(?:[ ._-]+(?:simplified|traditional|sdh|forced|cc|[a-z]{2,3})){1,3}$/i, '');
+    const codes = ['en', 'eng', 'zh', 'chi', 'zho', 'chs', 'cht', 'zh-cn', 'zh-tw', 'zh-hans', 'zh-hant',
+      'fr', 'fra', 'fre', 'de', 'deu', 'ger', 'es', 'spa', 'ja', 'jpn', 'ko', 'kor', 'ita', 'dut', 'nld',
+      'gre', 'por', 'rus', 'ru', 'swe', 'ara', '中文', '简中', '繁中', '中英双语', '简体中文', '繁体中文', '英文'];
+    const names = ['english', 'chinese', 'french', 'german', 'spanish', 'japanese', 'korean', 'italian',
+      'dutch', 'arabic', 'portuguese', 'brazilian portuguese', 'european spanish', 'croatian', 'czech',
+      'danish', 'finnish', 'greek', 'hebrew', 'hungarian', 'indonesian', 'malay', 'norwegian bokmal',
+      'polish', 'romanian', 'russian', 'swedish', 'thai', 'turkish', 'ukrainian', 'vietnamese'];
+    return codes.includes(language) || names.includes(language);
+  }
+
+  private static feature(name: string): boolean {
+    return !/(^|[ ._-])(sample|trailer|bonus|preview|featurette|预告片?|花絮)([ ._-]|$)/i.test(name);
+  }
+
   static matchSidecarSubtitles(entries: RemoteFileEntry[], videoName: string): SubtitleTrackOption[] {
-    const baseLower = Formatters.stripExtension(videoName).toLowerCase();
+    const baseLower = Formatters.stripExtension(videoName).toLowerCase().replace(/[._ ]+$/, '');
+    if (!baseLower) return [];
     const normBase = baseLower.replace(/\s+/g, '');
     const videoEpisode = Formatters.episodeKey(videoName);
+    // A bare language name is safe only with one unambiguous feature, never for a sample.
+    const videos = entries.filter(e => e.isVideo && !e.isDirectory && Formatters.feature(e.name));
+    const single = videos.length === 1 && videos[0].name.toLowerCase() === videoName.toLowerCase();
     const matched: SubtitleTrackOption[] = [];
     const score: number[] = [];
     for (let sIdx = 0; sIdx < entries.length; sIdx++) {
@@ -166,17 +209,30 @@ export class Formatters {
         || subBase.startsWith(baseLower + '.') || subBase.startsWith(baseLower + '_') || subBase.startsWith(baseLower + ' ')
         || (normBase.length > 0 && (subNorm === normBase || subNorm.startsWith(normBase + '.')));
       const sameEpisode = !!videoEpisode && Formatters.episodeKey(se.name) === videoEpisode;
-      if (!exact && !sameEpisode) continue;
+      const languageOnly = single && Formatters.isLanguageName(subBase);
+      if (!exact && !sameEpisode && !languageOnly) continue;
+      if (!exact && sameEpisode) {
+        // Do not cross-attach unrelated shows sharing the same episode number.
+        const prefix = (title: string): string => title.toLowerCase()
+          .split(/s\d{1,2}[\s._-]*e\d{1,3}|\d{1,2}x\d{1,3}|第\s*\d+\s*集|\bep?\d+\b/)[0].replace(/[\s._-]/g, '');
+        const left = prefix(baseLower);
+        const right = prefix(subBase);
+        if (left && right && left !== right) continue;
+      }
+      const assist = /(?:^|[\s._(\[-])(sdh|cc|forced)(?=$|[\s._)\]-])/i.test(subBase);
       const detected = Formatters.detectSubtitleLanguage(se.name, matched.length);
       matched.push({
         lang: detected.lang,
-        label: detected.label,
+        label: (detected.lang.startsWith('track_') ? se.name : detected.label) +
+          (assist ? (/forced/i.test(subBase) ? ' · 强制' : ' · SDH') : ''),
         url: se.fullUrl,
+        pairedUrl: se.pairedUrl,
         format: se.name.substring(se.name.lastIndexOf('.') + 1).toLowerCase()
       });
       const langRank = detected.lang === 'zh-en' ? 0 : (detected.lang === 'zh' ? 1 : (detected.lang === 'en' ? 2 : 3));
       // 语言优先于片名精确度：中文「集号命中」也要排到英文「完整片名命中」前面
-      score.push(langRank * 10 + (exact ? 0 : 1));
+      score.push(langRank * 10 + (exact ? 0 : (sameEpisode ? 1 : 2)) +
+        (assist ? 5 : 0) + (detected.label === '繁体中文' ? 1 : 0));
     }
     // 先按「中文 > 英文 > 未知」重排；同语言内，完整片名命中排在集号命中前。
     const order: number[] = [];
@@ -484,6 +540,19 @@ export class Formatters {
       return false;
     };
 
+    // SubDL 的语言字段是英文名（chinese bg code / big_5_code / korean ...），先按名字识别，
+    // 否则标签会直接显示原始字符串。
+    const hasWord = (w: string): boolean => lower.indexOf(w) >= 0;
+    if (hasWord('chinese') || hasWord('big5') || hasWord('big_5') || hasWord('big-5')) {
+      const traditional = hasWord('traditional') || hasWord('big5') || hasWord('big_5') || hasWord('big-5') || hasWord('cht');
+      return { lang: 'zh', label: traditional ? '繁体中文' : '中文', url: '' };
+    }
+    if (/中英双语|中英双字|(?:chs|cht|zh)[._-](?:en|eng)\b/i.test(lower)) {
+      return { lang: 'zh-en', label: '中英双语', url: '' };
+    }
+    if (/简体中文|繁体中文|(?:^|[._-])zh[._-](?:hans|hant|tw|cn)\b/.test(lower)) {
+      return { lang: 'zh', label: /繁体|hant|[._-]tw\b/.test(lower) ? '繁体中文' : '中文', url: '' };
+    }
     if (matchToken(['zh', 'zho', 'chi', 'chs', 'cht', 'cn', 'sc', 'tc', '中文', '简中', '繁中', '简体', '繁体'])) {
       return { lang: 'zh', label: lower.includes('cht') || lower.includes('tc') || lower.includes('繁') ? '繁体中文' : '中文', url: '' };
     }

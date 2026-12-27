@@ -41,6 +41,72 @@ export struct SubtitleStylePage {
             onLanguageMode: (m: SubtitleLanguageMode) => this.session.setLanguageMode(m)
           })
 
+          // 双外挂字幕独立样式：主字幕颜色 & 副字幕字号/颜色
+          Column({ space: 10 }) {
+            Text('双字幕样式')
+              .fontSize(13)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#9CA3AF')
+
+            Row({ space: 8 }) {
+              Text('主字幕颜色').fontSize(12).fontColor('#D1D5DB').layoutWeight(1)
+              ForEach(['#FFFFFF', '#FFD700', '#7DD3FC', '#86EFAC'], (hex: string) => {
+                Column()
+                  .width(22)
+                  .height(22)
+                  .borderRadius(11)
+                  .backgroundColor(hex)
+                  .border({
+                    width: this.session.primaryColorHex === hex ? 2 : 1,
+                    color: this.session.primaryColorHex === hex ? '#3B82F6' : '#374151'
+                  })
+                  .onClick(() => { this.session.primaryColorHex = hex; })
+              }, (hex: string) => `pri_col_${hex}_${this.session.primaryColorHex === hex}`)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 8 }) {
+              Text(`副字幕字号 ${this.session.secondaryFontFp}fp`).fontSize(12).fontColor('#D1D5DB').layoutWeight(1)
+              Slider({
+                value: this.session.secondaryFontFp,
+                min: 12,
+                max: 28,
+                step: 1
+              })
+                .width(130)
+                .selectedColor('#3B82F6')
+                .onChange((v: number) => {
+                  this.session.secondaryFontFp = Math.round(v);
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: 8 }) {
+              Text('副字幕颜色').fontSize(12).fontColor('#D1D5DB').layoutWeight(1)
+              ForEach(['#FFD700', '#FFFFFF', '#7DD3FC', '#F9A8D4'], (hex: string) => {
+                Column()
+                  .width(22)
+                  .height(22)
+                  .borderRadius(11)
+                  .backgroundColor(hex)
+                  .border({
+                    width: this.session.secondaryColorHex === hex ? 2 : 1,
+                    color: this.session.secondaryColorHex === hex ? '#3B82F6' : '#374151'
+                  })
+                  .onClick(() => { this.session.secondaryColorHex = hex; })
+              }, (hex: string) => `sec_col_${hex}_${this.session.secondaryColorHex === hex}`)
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+          }
+          .width('100%')
+          .padding(14)
+          .borderRadius(12)
+          .backgroundColor('#14161D')
+          .alignItems(HorizontalAlign.Start)
+
         }
         .padding({ left: 18, right: 18, top: 8, bottom: 36 })
         .width('100%')

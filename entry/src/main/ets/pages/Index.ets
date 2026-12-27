@@ -14,8 +14,10 @@ import {
 } from '../common/Types';
 import { PrivacyConsentDialog } from '../components/PrivacyConsentDialog';
 import { Layout } from '../common/Layout';
+import { ThemeManager } from '../common/ThemeManager';
 import { AppConstants } from '../common/Constants';
 import { AppStore } from '../services/AppStore';
+import { CatalogLaunchPreset, LibraryCatalog } from '../services/LibraryCatalog';
 import { MusicPlayerService } from '../services/MusicPlayerService';
 import { HistoryView } from './HistoryView';
 import { LibraryView } from './LibraryView';
@@ -54,6 +56,7 @@ struct Index {
   }
 
   onPageShow(): void {
+    ThemeManager.restoreChrome();
     if (this.store.pendingLaunchItem && this.store.privacyAccepted) {
       const target = this.store.pendingLaunchItem;
       this.store.pendingLaunchItem = null;
@@ -99,7 +102,7 @@ struct Index {
     const params: PlayerLaunchParams = {
       item: first,
       source: src,
-      startPositionMs: this.store.getHistoryForItem(first.id)?.positionMs || 0,
+      startPositionMs: LibraryCatalog.resumePosition(this.store.getHistoryForItem(first.id)),
       playlist: items
     };
     this.pushRoute('pages/PlayerPage', params);
@@ -112,10 +115,12 @@ struct Index {
       return;
     }
     const src = this.store.sources.find(s => s.id === item.sourceId);
+    const group = this.store.visibleSeriesFor(item);
     const params: PlayerLaunchParams = {
       item,
       source: src,
-      startPositionMs: startPosMs
+      startPositionMs: startPosMs,
+      playlist: group?.episodes
     };
     this.pushRoute('pages/PlayerPage', params);
   }
@@ -141,8 +146,8 @@ struct Index {
     this.pushRoute('pages/MediaDetailPage', params);
   }
 
-  private openSourceForm(editing: MediaSource | null): void {
-    const params: SourceFormParams = { editingSource: editing ?? undefined };
+  private openSourceForm(editing: MediaSource | null, cloud: boolean = false): void {
+    const params: SourceFormParams = { cloud, editingSource: editing ?? undefined };
     this.pushRoute('pages/SourceFormPage', params);
   }
 
@@ -224,16 +229,19 @@ struct Index {
   bottomTabBtn(index: number, label: string) {
     Column({ space: 4 }) {
       SymbolGlyph(this.tabSymbol(index, this.activeTab === index))
-        .fontSize(20)
+        .fontSize(22)
         .fontColor([this.activeTab === index ? $r('app.color.accent_blue') : $r('app.color.text_muted')])
       Text(label)
-        .fontSize(10)
+        .fontSize(12)
         .fontWeight(this.activeTab === index ? FontWeight.Bold : FontWeight.Normal)
         .fontColor(this.activeTab === index ? $r('app.color.accent_blue') : $r('app.color.text_body_muted'))
     }
     .layoutWeight(1)
     .height('100%')
     .justifyContent(FlexAlign.Center)
+    .accessibilityGroup(true)
+    .accessibilityText(this.activeTab === index ? label + '，已选中' : label)
+    .focusable(true)
     .onClick(() => {
       this.activeTab = index;
     })
@@ -249,16 +257,25 @@ struct Index {
         onOpenSeries: (grp: SeriesGroup) => this.openSeriesDetail(grp),
         onPlayDirect: (item: MediaItem, startPosMs: number) => this.launchPlayer(item, startPosMs),
         onGoSources: () => { this.activeTab = 1; },
+        onAddSource: (cloud?: boolean) => {
+          if (!this.store.canAddSource()) {
+            this.pushRoute('pages/ProStorePage');
+            return;
+          }
+          this.openSourceForm(null, cloud);
+        },
+        onOpenOnlineMedia: () => this.pushRoute('pages/OnlineMediaPage'),
+        onOpenWifiTransfer: () => this.pushRoute('pages/WifiTransferPage'),
         onOpenSearch: () => this.pushRoute('pages/SearchPage'),
         onOpenVault: () => this.pushRoute('pages/PrivacyVaultPage'),
         onPlayAlbum: (album: MusicAlbum) => this.playAlbum(album),
         onPlayMovieList: (items: MediaItem[]) => this.playMovieList(items),
         onOpenMusicPlayer: () => this.pushRoute('pages/MusicPlayerPage'),
-        onOpenLibrary: (target: string) => {
+        onOpenLibrary: (target: string, preset?: CatalogLaunchPreset) => {
           if (target === 'movie') {
-            this.pushRoute('pages/MovieLibraryPage');
+            this.pushRoute('pages/MovieLibraryPage', preset);
           } else if (target === 'tv') {
-            this.pushRoute('pages/SeriesLibraryPage');
+            this.pushRoute('pages/SeriesLibraryPage', preset);
           } else if (target === 'music') {
             this.pushRoute('pages/MusicLibraryPage');
           } else if (target === 'local') {
@@ -272,9 +289,10 @@ struct Index {
       SourcesView({
         breakpoint: this.store.currentBreakpoint,
         contentWidth: this.contentWidth(),
-        onOpenEditor: (editing: MediaSource | null) => this.openSourceForm(editing),
+        onOpenEditor: (editing: MediaSource | null, cloud?: boolean) => this.openSourceForm(editing, cloud),
         onBrowseSource: (src: MediaSource) => this.openSourceBrowser(src),
         onRequestPro: () => this.pushRoute('pages/ProStorePage'),
+        onOpenWifiTransfer: () => this.pushRoute('pages/WifiTransferPage'),
         onPlayItem: (item: MediaItem, startPosMs: number) => this.launchPlayer(item, startPosMs)
       })
     } else if (this.activeTab === 2) {
@@ -299,9 +317,36 @@ struct Index {
     }
   }
 
+  @Builder
+  startupView() {
+    Column({ space: 16 }) {
+      Image($r('app.media.ic_brand_prism')).width(56).height(56).borderRadius(14)
+      if (this.store.startupError) {
+        Text('影库未能打开')
+          .fontSize(23).fontWeight(FontWeight.Bold).fontColor($r('app.color.text_primary'))
+        Text(this.store.startupError)
+          .fontSize(15).lineHeight(23).fontColor($r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+        Button('重新打开影库')
+          .height(46).padding({ left: 30, right: 30 }).borderRadius(14)
+          .fontColor(Color.White).fontSize(15).backgroundColor($r('app.color.accent_blue'))
+          .onClick(() => {
+            if (this.store.startupError) this.store.retryStartup();
+          })
+      } else {
+        LoadingProgress().width(28).height(28).color($r('app.color.accent_blue'))
+        Text('正在打开影库').fontSize(14).fontColor($r('app.color.text_secondary'))
+      }
+    }
+    .width('100%').constraintSize({ maxWidth: 460 }).padding(28)
+    .alignItems(HorizontalAlign.Center)
+  }
+
   build() {
     Stack() {
-      if (this.isDesktopOrTablet()) {
+      if (!this.store.initialized) {
+        this.startupView()
+      } else if (this.isDesktopOrTablet()) {
         // Tablet & HarmonyOS PC (2in1) Sidebar + Content Shell
         Row() {
           Column({ space: 8 }) {
@@ -327,7 +372,7 @@ struct Index {
             .justifyContent(this.railMode() ? FlexAlign.Center : FlexAlign.Start)
             .onClick(() => this.toggleSidebar())
 
-            this.navItem(0, '棱镜播放器')
+            this.navItem(0, '影库')
             this.navItem(1, '片源管理')
             this.navItem(2, '最近观看')
             this.navItem(3, '设置与 Pro')
@@ -344,7 +389,7 @@ struct Index {
                     .fontColor($r('app.color.accent_gold'))
                     .maxLines(1)
                 }
-                Text(this.store.isPro ? '手机+平板+PC 通用' : '无限源 / 4K / ASS 字幕')
+                Text(this.store.isPro ? '手机+平板+PC 通用' : '解锁无限网络源与多端权益')
                   .fontSize(11)
                   .fontColor($r('app.color.text_body_muted'))
                   .maxLines(1)
@@ -401,7 +446,7 @@ struct Index {
       if (this.store.initialized && !this.store.privacyAccepted) {
         PrivacyConsentDialog({
           onAccept: () => {
-            this.store.acceptPrivacyPolicy();
+            this.store.acceptPrivacyPolicy().catch((e: Error) => this.store.startupFailed(e.message));
           },
           onDecline: () => {
             const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;

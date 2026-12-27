@@ -8,6 +8,7 @@ export interface NativeTrackInfo {
   channels: number;
   width: number;
   height: number;
+  frameRate?: number;
 }
 
 export interface NativePlayerEvent {
@@ -28,6 +29,7 @@ export interface ProxyStreamConfig {
   url: string;
   authHeader?: string;
   userAgent?: string;
+  referer?: string;
   allowInsecureTls?: boolean;
   cacheAlist302?: boolean;
   smbHost?: string;
@@ -102,7 +104,9 @@ export const startStreamProxy: (cacheBudgetMb: number, diskDir?: string, diskBud
 export const stopStreamProxy: () => void;
 export const clearProxyDiskCache: () => void;
 export const registerProxyStream: (streamId: string, config: ProxyStreamConfig) => string;
+export const castRelay: (action: string, streamId: string, address?: string) => string;
 export const unregisterProxyStream: (streamId: string) => void;
+export const resetProxyConnections: (streamId?: string) => void;
 export const getProxyStats: (streamId: string, fromByte?: number) => ProxyStreamStats;
 export const getProxyCacheBitmap: (streamId: string, startBlock: number, count: number) => string;
 
@@ -160,3 +164,108 @@ export interface RarExtractResult {
   names: string[];
 }
 export const rarExtractTo: (archivePath: string, destDir: string) => Promise<RarExtractResult>;
+
+export interface MediaChapter {
+  index: number;
+  startMs: number;
+  endMs: number;
+  title: string;
+}
+
+export interface ScrubThumbnail {
+  ok: boolean;
+  width: number;
+  height: number;
+  rgba: ArrayBuffer;
+}
+
+export interface BitmapSubtitleFrame {
+  startMs: number;
+  endMs: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  canvasWidth: number;
+  canvasHeight: number;
+  rgba: ArrayBuffer;
+}
+
+export interface MediaProbeResult {
+  chapters: MediaChapter[];
+  tracks: NativeTrackInfo[];
+}
+export const probeMediaFromUrl: (url: string) => Promise<MediaProbeResult>;
+export const probeMediaFromFd: (fd: number, offset: number, size: number) => Promise<MediaProbeResult>;
+
+export const probeChaptersFromUrl: (url: string) => Promise<MediaChapter[]>;
+export const probeChaptersFromFd: (fd: number, offset: number, size: number) => Promise<MediaChapter[]>;
+export const extractThumbnailFromFd: (
+  fd: number,
+  offset: number,
+  size: number,
+  timeMs: number,
+  maxWidth?: number
+) => Promise<ScrubThumbnail>;
+export const extractThumbnailFromProxy: (
+  streamId: string,
+  url: string,
+  timeMs: number,
+  maxWidth?: number
+) => Promise<ScrubThumbnail>;
+
+export const openBitmapSubtitleSessionAsync: (urlOrFd: string | number, offset: number, size: number, streamIndex: number) => Promise<number>;
+export const openBitmapSubtitleSession: (
+  urlOrFd: string | number,
+  offset?: number,
+  size?: number,
+  streamIndex?: number
+) => number;
+export const seekBitmapSubtitleSession: (sessionId: number, positionMs: number) => void;
+export const pollBitmapSubtitleFrame: (sessionId: number, positionMs: number) => BitmapSubtitleFrame | null;
+export const closeBitmapSubtitleSession: (sessionId: number) => void;
+
+export interface UnifiedPlayerEvent {
+  type: 'state' | 'position' | 'duration' | 'resolution' | 'buffering' | 'eos' | 'seekDone' | 'tracksReady' | 'decoderMode' | 'error';
+  state?: number;
+  positionMs?: number;
+  durationMs?: number;
+  width?: number;
+  height?: number;
+  errorCode?: number;
+  errorMsg?: string;
+  decoderMode?: 'hw' | 'sw';
+}
+
+export const createUnifiedPlayer: () => number;
+export const destroyUnifiedPlayer: (playerId: number) => void;
+export const bindUnifiedSurface: (playerId: number, surfaceId: string) => boolean;
+export const setUnifiedUrlSource: (playerId: number, url: string, headersJson?: string) => boolean;
+export const setUnifiedFdSource: (playerId: number, fd: number, offset: number, size: number) => boolean;
+export const prepareUnifiedPlayer: (playerId: number) => boolean;
+export const playUnifiedPlayer: (playerId: number) => boolean;
+export const pauseUnifiedPlayer: (playerId: number) => boolean;
+export const stopUnifiedPlayer: (playerId: number) => boolean;
+export const seekUnifiedPlayer: (playerId: number, positionMs: number) => boolean;
+export const setUnifiedRate: (playerId: number, rate: number) => boolean;
+export const setUnifiedVolume: (playerId: number, volume: number) => boolean;
+export const setUnifiedVolumeGain: (playerId: number, gainPct: number) => boolean;
+export const setUnifiedAudioDelay: (playerId: number, delayMs: number) => boolean;
+export const getUnifiedTracks: (playerId: number) => NativeTrackInfo[];
+export const selectUnifiedTrack: (playerId: number, trackIndex: number) => boolean;
+export const setUnifiedEventCallback: (playerId: number, callback: (event: UnifiedPlayerEvent) => void) => void;
+
+export interface WifiTransferStatus {
+  running: boolean;
+  port: number;
+  revision: number;
+  uploadedCount: number;
+  activeFile: string;
+  activeReceivedBytes: number;
+  activeTotalBytes: number;
+  lastCompletedFile: string;
+}
+
+export const startWifiTransferServer: (uploadDir: string, preferredPort?: number) => number;
+export const stopWifiTransferServer: () => void;
+export const getWifiTransferStatus: () => WifiTransferStatus;

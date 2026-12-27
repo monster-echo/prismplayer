@@ -94,9 +94,29 @@ export struct SubtitleOnlinePage {
           .fontColor(Color.White)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(`${result.sourceName} · ${result.format}`)
-          .fontSize(10)
-          .fontColor('#6B7280')
+        Row({ space: 6 }) {
+          Text(result.format ? `${result.sourceName} · ${result.format}` : result.sourceName)
+            .fontSize(10)
+            .fontColor('#6B7280')
+          if (result.matchBadge) {
+            Text(result.matchBadge)
+              .fontSize(9)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(result.matchBadge === '哈希精准' ? '#10B981' : (result.matchBadge === '版本匹配' ? '#60A5FA' : '#38BDF8'))
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .borderRadius(4)
+              .backgroundColor(result.matchBadge === '哈希精准' ? '#1A10B981' : '#1A3B82F6')
+          }
+          if (result.note) {
+            Text(result.note)
+              .fontSize(9)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#F59E0B')
+              .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+              .borderRadius(4)
+              .backgroundColor('#1AF59E0B')
+          }
+        }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
@@ -213,13 +233,15 @@ export struct SubtitleOnlinePage {
           .border({ width: 0.7, color: '#1FFFFFFF' })
           .alignItems(HorizontalAlign.Start)
 
-          if (this.session.onlineSearching || this.session.onlineResults.length > 0) {
+          if (this.session.onlineSearching || this.session.onlineSearched) {
             Column({ space: 10 }) {
-              SubtitleSectionHeader({
-                title: `候选（${this.session.onlineResults.length}）`
-              })
+              if (this.session.onlineSearching || this.session.onlineResults.length > 0) {
+                SubtitleSectionHeader({
+                  title: `候选（${this.session.onlineResults.length}）`
+                })
+              }
               if (this.session.onlineFuzzyFallback && this.session.onlineResults.length > 0) {
-                Text(`未找到 ${this.session.mediaMatchScopeLabel()} 精确字幕，以下为同剧结果`)
+                Text(`未找到 ${this.session.mediaMatchScopeLabel()} 精确字幕 · 以下结果可能对不上本集`)
                   .fontSize(11)
                   .lineHeight(17)
                   .fontColor('#F59E0B')
@@ -229,14 +251,14 @@ export struct SubtitleOnlinePage {
                   .backgroundColor('#1AF59E0B')
               }
               if (this.session.onlineResults.length === 0) {
-                Text('搜索中...')
+                Text(this.session.onlineSearching ? '搜索中...' : '没有找到字幕 · 换个语言或关键词再试')
                   .fontSize(12)
                   .fontColor('#6B7280')
                   .padding({ top: 4, bottom: 4 })
               } else {
                 ForEach(this.session.onlineResults, (result: OnlineSubtitleResult) => {
                   this.resultRow(result)
-                }, (result: OnlineSubtitleResult) => `online_${result.id}_${this.mountingId === result.id}`)
+                }, (result: OnlineSubtitleResult) => `online_${result.id}_${result.format}_${result.note || ''}_${result.matchBadge || ''}_${this.mountingId === result.id}`)
               }
             }
             .width('100%')

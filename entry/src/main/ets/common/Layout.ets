@@ -61,6 +61,7 @@ export class Layout {
   }
 
   static sidebarWidth(bp: BreakpointType, collapsed: boolean): number {
+    if (!Layout.useSidebar(bp)) return 0;
     if (bp === 'xl') return collapsed ? Layout.RAIL_WIDTH : Layout.SIDEBAR_XL;
     if (bp === 'lg') return collapsed ? Layout.RAIL_WIDTH : Layout.SIDEBAR_LG;
     return Layout.RAIL_WIDTH;
@@ -116,13 +117,11 @@ export class Layout {
     return Math.max(2, Math.min(maxColumns, columns));
   }
 
-  /** 海报墙列数：大屏给更大的海报，而不是把手机列数横向拉伸。 */
-
   /** 首页精选横幅高度：随断点放大，但不无限拉伸。 */
   static heroHeight(bp: BreakpointType): number {
-    if (bp === 'xl') return 336;
-    if (bp === 'lg') return 310;
-    if (bp === 'md') return 272;
-    return 224;
+    if (bp === 'xl') return 396;
+    if (bp === 'lg') return 354;
+    if (bp === 'md') return 318;
+    return 332;
   }
 }

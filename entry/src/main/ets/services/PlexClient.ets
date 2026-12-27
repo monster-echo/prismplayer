@@ -39,6 +39,15 @@ interface PlexMediaObj {
   Part?: PlexPartObj[];
 }
 
+interface PlexGuidObj {
+  id?: string;
+}
+
+export interface PlexExternalIds {
+  tmdbId: number;
+  imdbId: string;
+}
+
 interface PlexMetadataObj {
   ratingKey?: string;
   key?: string;
@@ -47,6 +56,8 @@ interface PlexMetadataObj {
   originalTitle?: string;
   parentTitle?: string;
   grandparentTitle?: string;
+  parentRatingKey?: string;
+  grandparentRatingKey?: string;
   index?: number;
   parentIndex?: number;
   year?: number;
@@ -57,6 +68,7 @@ interface PlexMetadataObj {
   art?: string;
   duration?: number;
   addedAt?: number;
+  Guid?: PlexGuidObj[];
   Media?: PlexMediaObj[];
 }
 
@@ -277,6 +289,83 @@ export class PlexClient {
     throw new Error(`HTTP ${lastStatus}`);
   }
 
+  static parseExternalIds(guids?: PlexGuidObj[]): PlexExternalIds {
+    let tmdbId = 0;
+    let imdbId = '';
+    if (!guids) return { tmdbId, imdbId };
+    for (let i = 0; i < guids.length; i++) {
+      const raw = (guids[i].id || '').trim();
+      if (!raw) continue;
+      if (raw.startsWith('tmdb://')) {
+        const parsed = parseInt(raw.substring('tmdb://'.length), 10);
+        if (parsed > 0) tmdbId = parsed;
+      } else if (raw.startsWith('imdb://')) {
+        const val = raw.substring('imdb://'.length).trim();
+        if (val) imdbId = val;
+      }
+    }
+    return { tmdbId, imdbId };
+  }
+
+  private static externalIdCache: Map<string, PlexExternalIds> = new Map<string, PlexExternalIds>();
+
+  /**
+   * 按需拉取单个 Plex 条目的精确外部 ID（imdb:// / tmdb://），带内存缓存与 1.5s 超时保护。
+   * 单集自身的 Guid 是「这一集」的 ID（tmdb/imdb 都是集级），字幕站只认「剧集」级 ID，
+   * 所以电影取自身、剧集取 grandparentRatingKey 指向的剧，别拿集级 ID 去搜。
+   */
+  static async fetchExternalIds(source: MediaSource, item: MediaItem): Promise<PlexExternalIds> {
+    const cached = PlexClient.externalIdCache.get(item.id);
+    if (cached) return cached;
+    const prefix = `${source.id}_plex_`;
+    if (!item.id.startsWith(prefix)) {
+      return { tmdbId: item.tmdbId || 0, imdbId: '' };
+    }
+    const ratingKey = item.id.substring(prefix.length);
+    if (!ratingKey) return { tmdbId: item.tmdbId || 0, imdbId: '' };
+    const fetchMeta = async (key: string): Promise<PlexMetadataObj | undefined> => {
+      const resp = await PlexClient.getJson(source, `/library/metadata/${key}?includeGuids=1`);
+      return resp.MediaContainer?.Metadata && resp.MediaContainer.Metadata.length > 0
+        ? resp.MediaContainer.Metadata[0]
+        : undefined;
+    };
+    const fallback: PlexExternalIds = { tmdbId: item.tmdbId || 0, imdbId: '' };
+    const task = (async (): Promise<PlexExternalIds> => {
+      try {
+        const meta = await fetchMeta(ratingKey);
+        const ownIds = PlexClient.parseExternalIds(meta?.Guid);
+        const showKey = (meta?.grandparentRatingKey || '').trim();
+        let resolved: PlexExternalIds = {
+          tmdbId: ownIds.tmdbId > 0 ? ownIds.tmdbId : (item.tmdbId || 0),
+          imdbId: ownIds.imdbId
+        };
+        if (showKey && showKey !== ratingKey) {
+          try {
+            const showIds = PlexClient.parseExternalIds((await fetchMeta(showKey))?.Guid);
+            if (showIds.tmdbId > 0 || showIds.imdbId) {
+              resolved = {
+                tmdbId: showIds.tmdbId > 0 ? showIds.tmdbId : (item.tmdbId || 0),
+                imdbId: showIds.imdbId
+              };
+            }
+          } catch (_e) {
+            // 剧集级取不到就退回集级 ID
+          }
+        }
+        if (resolved.tmdbId > 0 || resolved.imdbId) {
+          PlexClient.externalIdCache.set(item.id, resolved);
+        }
+        return resolved;
+      } catch (_e) {
+        return fallback;
+      }
+    })();
+    const timeout = new Promise<PlexExternalIds>((resolve) => {
+      setTimeout(() => resolve(fallback), 1500);
+    });
+    return Promise.race([task, timeout]);
+  }
+
   static async probeSubtitleTracks(source: MediaSource, item: MediaItem): Promise<SubtitleTrackOption[]> {
     const prefix = `${source.id}_plex_`;
     if (!item.id.startsWith(prefix)) {
@@ -393,7 +482,7 @@ export class PlexClient {
       if (sec.type === 'movie') {
         const resp = await PlexClient.getJson(
           source,
-          `/library/sections/${sec.key}/all?X-Plex-Container-Start=0&X-Plex-Container-Size=2000`
+          `/library/sections/${sec.key}/all?includeGuids=1&X-Plex-Container-Start=0&X-Plex-Container-Size=2000`
         );
         const list = resp.MediaContainer?.Metadata || [];
         for (let i = 0; i < list.length && out.length < maxItems; i++) {
@@ -404,6 +493,7 @@ export class PlexClient {
           const filePath = part.file || part.key;
           const fileName = filePath.substring(filePath.lastIndexOf('/') + 1);
           const subTracks = PlexClient.findSubtitleTracks(source, part);
+          const extIds = PlexClient.parseExternalIds(m.Guid);
           out.push({
             id: `${source.id}_plex_${m.ratingKey}`,
             sourceId: source.id,
@@ -425,7 +515,7 @@ export class PlexClient {
             backdropUrl: m.art ? PlexClient.appendToken(source.baseUrl, m.art, source.password) : '',
             rating: m.audienceRating || m.rating || 0,
             qualityTag: PlexClient.buildMetadataQuality(m),
-            tmdbId: 0,
+            tmdbId: extIds.tmdbId,
             durationMs: m.duration || media?.duration || 0,
             subtitleUrl: subTracks.length > 0 ? subTracks[0].url : '',
             subtitleTracks: subTracks,
@@ -435,12 +525,13 @@ export class PlexClient {
       } else if (sec.type === 'show') {
         const showsResp = await PlexClient.getJson(
           source,
-          `/library/sections/${sec.key}/all?X-Plex-Container-Start=0&X-Plex-Container-Size=2000`
+          `/library/sections/${sec.key}/all?includeGuids=1&X-Plex-Container-Start=0&X-Plex-Container-Size=2000`
         );
         const shows = showsResp.MediaContainer?.Metadata || [];
         for (let shIdx = 0; shIdx < shows.length && out.length < maxItems; shIdx++) {
           const show = shows[shIdx];
           if (!show.ratingKey) continue;
+          const showExtIds = PlexClient.parseExternalIds(show.Guid);
           const epResp = await PlexClient.getJson(
             source,
             `/library/metadata/${show.ratingKey}/allLeaves?X-Plex-Container-Start=0&X-Plex-Container-Size=2000`
@@ -480,7 +571,7 @@ export class PlexClient {
               backdropUrl: showArt,
               rating: show.audienceRating || show.rating || 0,
               qualityTag: PlexClient.buildMetadataQuality(ep),
-              tmdbId: 0,
+              tmdbId: showExtIds.tmdbId,
               durationMs: ep.duration || media?.duration || 0,
               subtitleUrl: subTracks.length > 0 ? subTracks[0].url : '',
               subtitleTracks: subTracks,

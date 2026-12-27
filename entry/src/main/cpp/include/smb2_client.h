@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -39,6 +40,7 @@ public:
 
     bool Connect(const SmbConnectionConfig& config, std::string& errOut);
     void Disconnect();
+    void ShutdownSocket();
     bool IsConnected() const { return sockFd_ >= 0 && treeConnected_; }
 
     SmbListResult ListDirectory(const std::string& shareRelDir);
@@ -65,6 +67,7 @@ private:
     bool DoTreeConnect(const SmbConnectionConfig& config, std::string& errOut);
 
     int sockFd_ = -1;
+    std::atomic<int> rawSockFd_{-1};
     uint64_t messageId_ = 0;
     uint64_t sessionId_ = 0;
     uint32_t treeId_ = 0;

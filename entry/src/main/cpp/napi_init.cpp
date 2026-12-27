@@ -14,10 +14,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bitmap_subtitle_decoder.h"
 #include "metadata_probe.h"
 #include "player_engine.h"
+#include "unified_player.h"
 #include "smb2_client.h"
 #include "stream_proxy.h"
+#include "wifi_transfer_server.h"
 #include "xcomponent_bridge.h"
 
 // 定义在 rar_archive.cpp
@@ -32,6 +35,11 @@ std::mutex g_playersMutex;
 std::atomic<int32_t> g_nextPlayerId{1};
 std::unordered_map<int32_t, std::unique_ptr<prism::NativePlayerEngine>> g_players;
 std::unordered_map<int32_t, napi_threadsafe_function> g_playerCallbacks;
+
+std::mutex g_unifiedMutex;
+std::atomic<int32_t> g_nextUnifiedId{1000};
+std::unordered_map<int32_t, std::shared_ptr<prism::UnifiedPlayerEngine>> g_unifiedPlayers;
+std::unordered_map<int32_t, napi_threadsafe_function> g_unifiedCallbacks;
 
 std::mutex g_httpsTsfnMutex;
 napi_threadsafe_function g_httpsFetchTsfn = nullptr;
@@ -198,6 +206,7 @@ napi_value RegisterProxyStream(napi_env env, napi_callback_info info) {
     cfg.url = GetPropString(env, args[1], "url");
     cfg.authHeader = GetPropString(env, args[1], "authHeader");
     cfg.userAgent = GetPropString(env, args[1], "userAgent", "PrismPlayer/1.0");
+    cfg.referer = GetPropString(env, args[1], "referer");
     cfg.allowInsecureTls = GetPropBool(env, args[1], "allowInsecureTls", false);
     cfg.cacheAlist302 = GetPropBool(env, args[1], "cacheAlist302", true);
     cfg.smbHost = GetPropString(env, args[1], "smbHost");
@@ -213,6 +222,23 @@ napi_value RegisterProxyStream(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+napi_value CastRelay(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3], result;
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string response;
+    if (argc >= 2) {
+        auto& proxy = prism::StreamRangeProxy::Instance();
+        auto action = GetStringArg(env, args[0]);
+        auto id = GetStringArg(env, args[1]);
+        if (action == "open" && argc == 3) response = proxy.StartCast(id, GetStringArg(env, args[2]));
+        if (action == "renew" && proxy.RenewCast(id)) response = "ok";
+        if (action == "close" && !id.empty()) proxy.StopCast(id);
+    }
+    napi_create_string_utf8(env, response.c_str(), response.size(), &result);
+    return result;
+}
+
 napi_value UnregisterProxyStream(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1];
@@ -220,6 +246,24 @@ napi_value UnregisterProxyStream(napi_env env, napi_callback_info info) {
     if (argc >= 1) {
         prism::StreamRangeProxy::Instance().UnregisterStream(GetStringArg(env, args[0]));
     }
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value ResetProxyConnections(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string streamId;
+    if (argc >= 1) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, args[0], &t);
+        if (t == napi_string) {
+            streamId = GetStringArg(env, args[0]);
+        }
+    }
+    prism::StreamRangeProxy::Instance().ResetConnections(streamId);
     napi_value undef;
     napi_get_undefined(env, &undef);
     return undef;
@@ -558,17 +602,7 @@ napi_value DeselectPlayerTrack(napi_env env, napi_callback_info info) {
     return ret;
 }
 
-napi_value GetPlayerTracks(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value args[1];
-    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    int32_t id = 0;
-    napi_get_value_int32(env, args[0], &id);
-    std::vector<prism::TrackInfo> tracks;
-    {
-        std::lock_guard<std::mutex> lock(g_playersMutex);
-        if (auto* p = FindPlayer(id)) tracks = p->GetTracks();
-    }
+napi_value TrackArray(napi_env env, const std::vector<prism::TrackInfo>& tracks) {
     napi_value arr;
     napi_create_array_with_length(env, tracks.size(), &arr);
     for (size_t i = 0; i < tracks.size(); ++i) {
@@ -583,9 +617,24 @@ napi_value GetPlayerTracks(napi_env env, napi_callback_info info) {
         SetIntProp(env, obj, "channels", tracks[i].channels);
         SetIntProp(env, obj, "width", tracks[i].width);
         SetIntProp(env, obj, "height", tracks[i].height);
+        SetDoubleProp(env, obj, "frameRate", tracks[i].frameRate);
         napi_set_element(env, arr, static_cast<uint32_t>(i), obj);
     }
     return arr;
+}
+
+napi_value GetPlayerTracks(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    std::vector<prism::TrackInfo> tracks;
+    {
+        std::lock_guard<std::mutex> lock(g_playersMutex);
+        if (auto* p = FindPlayer(id)) tracks = p->GetTracks();
+    }
+    return TrackArray(env, tracks);
 }
 
 napi_value SetPlayerEventCallback(napi_env env, napi_callback_info info) {
@@ -923,6 +972,762 @@ napi_value QueryVideoDecoderCapability(napi_env env, napi_callback_info info) {
     return obj;
 }
 
+// --- M2 Async Chapters & Scrub Thumbnails N-API ---
+struct ProbeAsyncWork {
+    enum Kind { CHAPTERS_URL, CHAPTERS_FD, THUMB_FD, THUMB_PROXY, BITMAP };
+    int32_t bitmapStream = -1;
+    int32_t bitmapId = -1;
+    Kind kind = CHAPTERS_URL;
+    std::string url;
+    std::string streamId;
+    int32_t dupFd = -1;
+    int64_t offset = 0;
+    int64_t size = 0;
+    int64_t timeMs = 0;
+    int32_t maxWidth = 320;
+
+    bool includeTracks = false;
+    std::vector<prism::TrackInfo> tracks;
+    std::vector<prism::MediaChapter> chapters;
+    prism::ScrubThumbnail thumb;
+
+    napi_deferred deferred = nullptr;
+    napi_async_work work = nullptr;
+
+    ~ProbeAsyncWork() {
+        if (dupFd >= 0) {
+            close(dupFd);
+            dupFd = -1;
+        }
+    }
+};
+
+void ExecuteProbeAsync(napi_env /*env*/, void* data) {
+    auto* job = static_cast<ProbeAsyncWork*>(data);
+    if (!job) return;
+    if (job->kind == ProbeAsyncWork::BITMAP) {
+        auto& manager = prism::BitmapSubtitleManager::Instance();
+        if (job->dupFd >= 0) {
+            int fd = job->dupFd;
+            job->dupFd = -1;
+            job->bitmapId = manager.OpenFromFd(fd, job->offset, job->size, job->bitmapStream);
+        } else if (!job->url.empty()) {
+            job->bitmapId = manager.OpenFromUrl(job->url, job->bitmapStream);
+        }
+    } else if (job->kind == ProbeAsyncWork::CHAPTERS_URL) {
+        job->chapters = prism::ProbeChaptersFromUrl(job->url, job->includeTracks ? &job->tracks : nullptr);
+    } else if (job->kind == ProbeAsyncWork::CHAPTERS_FD) {
+        int32_t fd = job->dupFd;
+        job->dupFd = -1;
+        job->chapters = prism::ProbeChaptersFromFd(fd, job->offset, job->size,
+                                                  job->includeTracks ? &job->tracks : nullptr);
+    } else if (job->kind == ProbeAsyncWork::THUMB_FD) {
+        int32_t fd = job->dupFd;
+        job->dupFd = -1;
+        job->thumb = prism::ExtractThumbnailFromFd(fd, job->offset, job->size, job->timeMs, job->maxWidth);
+    } else if (job->kind == ProbeAsyncWork::THUMB_PROXY) {
+        job->thumb = prism::ExtractThumbnailFromProxy(job->streamId, job->url, job->timeMs, job->maxWidth);
+    }
+}
+
+napi_value CreateArrayBufferFromVec(napi_env env, const std::vector<uint8_t>& vec) {
+    void* raw = nullptr;
+    napi_value buf = nullptr;
+    if (napi_create_arraybuffer(env, vec.size(), &raw, &buf) == napi_ok) {
+        if (!vec.empty() && raw != nullptr) {
+            std::memcpy(raw, vec.data(), vec.size());
+        }
+        return buf;
+    }
+    napi_create_arraybuffer(env, 0, &raw, &buf);
+    return buf;
+}
+
+napi_value ProbeResult(napi_env env, const ProbeAsyncWork& job, napi_value chapters) {
+    if (!job.includeTracks) return chapters;
+    napi_value result;
+    napi_create_object(env, &result);
+    napi_set_named_property(env, result, "chapters", chapters);
+    napi_set_named_property(env, result, "tracks", TrackArray(env, job.tracks));
+    return result;
+}
+
+void CompleteProbeAsync(napi_env env, napi_status /*status*/, void* data) {
+    std::unique_ptr<ProbeAsyncWork> job(static_cast<ProbeAsyncWork*>(data));
+    napi_value result = nullptr;
+    if (job->kind == ProbeAsyncWork::BITMAP) {
+        napi_create_int32(env, job->bitmapId, &result);
+    } else if (job->kind == ProbeAsyncWork::CHAPTERS_URL || job->kind == ProbeAsyncWork::CHAPTERS_FD) {
+        napi_create_array_with_length(env, job->chapters.size(), &result);
+        for (size_t i = 0; i < job->chapters.size(); ++i) {
+            const auto& ch = job->chapters[i];
+            napi_value obj;
+            napi_create_object(env, &obj);
+            SetIntProp(env, obj, "index", ch.index);
+            SetInt64Prop(env, obj, "startMs", ch.startMs);
+            SetInt64Prop(env, obj, "endMs", ch.endMs);
+            SetStrProp(env, obj, "title", ch.title);
+            napi_set_element(env, result, static_cast<uint32_t>(i), obj);
+        }
+        result = ProbeResult(env, *job, result);
+    } else {
+        napi_create_object(env, &result);
+        SetBoolProp(env, result, "ok", job->thumb.ok);
+        SetIntProp(env, result, "width", job->thumb.width);
+        SetIntProp(env, result, "height", job->thumb.height);
+        napi_value rgbaBuf = CreateArrayBufferFromVec(env, job->thumb.rgba);
+        napi_set_named_property(env, result, "rgba", rgbaBuf);
+    }
+
+    napi_resolve_deferred(env, job->deferred, result);
+    if (job->work) {
+        napi_delete_async_work(env, job->work);
+    }
+}
+
+napi_value LaunchProbeWork(napi_env env, ProbeAsyncWork* rawJob, const char* workNameStr) {
+    std::unique_ptr<ProbeAsyncWork> job(rawJob);
+    napi_value promise;
+    napi_create_promise(env, &job->deferred, &promise);
+    napi_value workName;
+    napi_create_string_utf8(env, workNameStr, NAPI_AUTO_LENGTH, &workName);
+    if (napi_create_async_work(env, nullptr, workName, ExecuteProbeAsync, CompleteProbeAsync,
+                               job.get(), &job->work) == napi_ok &&
+        napi_queue_async_work(env, job->work) == napi_ok) {
+        job.release();
+        return promise;
+    }
+    napi_value emptyVal = nullptr;
+    if (job->kind == ProbeAsyncWork::BITMAP) {
+        napi_create_int32(env, job->bitmapId, &emptyVal);
+    } else if (job->kind == ProbeAsyncWork::CHAPTERS_URL || job->kind == ProbeAsyncWork::CHAPTERS_FD) {
+        napi_create_array_with_length(env, 0, &emptyVal);
+        emptyVal = ProbeResult(env, *job, emptyVal);
+    } else {
+        napi_create_object(env, &emptyVal);
+        SetBoolProp(env, emptyVal, "ok", false);
+        SetIntProp(env, emptyVal, "width", 0);
+        SetIntProp(env, emptyVal, "height", 0);
+        void* raw = nullptr;
+        napi_value ab = nullptr;
+        napi_create_arraybuffer(env, 0, &raw, &ab);
+        napi_set_named_property(env, emptyVal, "rgba", ab);
+    }
+    napi_resolve_deferred(env, job->deferred, emptyVal);
+    if (job->work) napi_delete_async_work(env, job->work);
+    return promise;
+}
+
+template<bool IncludeTracks>
+napi_value ProbeChaptersFromUrl(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* job = new ProbeAsyncWork();
+    job->kind = ProbeAsyncWork::CHAPTERS_URL;
+    job->includeTracks = IncludeTracks;
+    if (argc >= 1) job->url = GetStringArg(env, args[0]);
+    return LaunchProbeWork(env, job, "PrismProbeChaptersUrl");
+}
+
+template<bool IncludeTracks>
+napi_value ProbeChaptersFromFd(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* job = new ProbeAsyncWork();
+    job->kind = ProbeAsyncWork::CHAPTERS_FD;
+    job->includeTracks = IncludeTracks;
+    int32_t fd = -1;
+    if (argc >= 1) napi_get_value_int32(env, args[0], &fd);
+    if (argc >= 2) napi_get_value_int64(env, args[1], &job->offset);
+    if (argc >= 3) napi_get_value_int64(env, args[2], &job->size);
+    if (fd >= 0) {
+        job->dupFd = dup(fd);
+    }
+    return LaunchProbeWork(env, job, "PrismProbeChaptersFd");
+}
+
+napi_value ExtractThumbnailFromFd(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* job = new ProbeAsyncWork();
+    job->kind = ProbeAsyncWork::THUMB_FD;
+    int32_t fd = -1;
+    if (argc >= 1) napi_get_value_int32(env, args[0], &fd);
+    if (argc >= 2) napi_get_value_int64(env, args[1], &job->offset);
+    if (argc >= 3) napi_get_value_int64(env, args[2], &job->size);
+    if (argc >= 4) napi_get_value_int64(env, args[3], &job->timeMs);
+    if (argc >= 5) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, args[4], &t);
+        if (t == napi_number) napi_get_value_int32(env, args[4], &job->maxWidth);
+    }
+    if (fd >= 0) {
+        job->dupFd = dup(fd);
+    }
+    return LaunchProbeWork(env, job, "PrismExtractThumbFd");
+}
+
+napi_value ExtractThumbnailFromProxy(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* job = new ProbeAsyncWork();
+    job->kind = ProbeAsyncWork::THUMB_PROXY;
+    if (argc >= 1) job->streamId = GetStringArg(env, args[0]);
+    if (argc >= 2) job->url = GetStringArg(env, args[1]);
+    if (argc >= 3) napi_get_value_int64(env, args[2], &job->timeMs);
+    if (argc >= 4) {
+        napi_valuetype t = napi_undefined;
+        napi_typeof(env, args[3], &t);
+        if (t == napi_number) napi_get_value_int32(env, args[3], &job->maxWidth);
+    }
+    return LaunchProbeWork(env, job, "PrismExtractThumbProxy");
+}
+
+// --- M2 Bitmap Subtitle Decoder N-API ---
+// FFmpeg probing, SMB/WebDAV reads and SUP indexing must stay off the ArkUI thread.
+napi_value OpenBitmapSubtitleSessionAsync(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* job = new ProbeAsyncWork();
+    job->kind = ProbeAsyncWork::BITMAP;
+    if (argc == 4) {
+        napi_valuetype type = napi_undefined;
+        napi_typeof(env, args[0], &type);
+        if (type == napi_number) {
+            int32_t fd = -1;
+            napi_get_value_int32(env, args[0], &fd);
+            if (fd >= 0) job->dupFd = dup(fd);
+        } else if (type == napi_string) {
+            job->url = GetStringArg(env, args[0]);
+        }
+        napi_get_value_int64(env, args[1], &job->offset);
+        napi_get_value_int64(env, args[2], &job->size);
+        napi_get_value_int32(env, args[3], &job->bitmapStream);
+    }
+    return LaunchProbeWork(env, job, "PrismOpenBitmap");
+}
+
+napi_value OpenBitmapSubtitleSession(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    int32_t sessionId = -1;
+    if (argc >= 1) {
+        napi_valuetype arg0Type = napi_undefined;
+        napi_typeof(env, args[0], &arg0Type);
+        int32_t streamIndex = -1;
+        if (argc >= 4) {
+            napi_valuetype t4 = napi_undefined;
+            napi_typeof(env, args[3], &t4);
+            if (t4 == napi_number) napi_get_value_int32(env, args[3], &streamIndex);
+        }
+        if (arg0Type == napi_string) {
+            std::string url = GetStringArg(env, args[0]);
+            sessionId = prism::BitmapSubtitleManager::Instance().OpenFromUrl(url, streamIndex);
+        } else if (arg0Type == napi_number) {
+            int32_t fd = -1;
+            int64_t offset = 0;
+            int64_t size = 0;
+            napi_get_value_int32(env, args[0], &fd);
+            if (argc >= 2) {
+                napi_valuetype t2 = napi_undefined;
+                napi_typeof(env, args[1], &t2);
+                if (t2 == napi_number) napi_get_value_int64(env, args[1], &offset);
+            }
+            if (argc >= 3) {
+                napi_valuetype t3 = napi_undefined;
+                napi_typeof(env, args[2], &t3);
+                if (t3 == napi_number) napi_get_value_int64(env, args[2], &size);
+            }
+            if (fd >= 0) {
+                int32_t dupFd = dup(fd);
+                if (dupFd >= 0) {
+                    sessionId = prism::BitmapSubtitleManager::Instance().OpenFromFd(
+                        dupFd, offset, size, streamIndex);
+                }
+            }
+        }
+    }
+
+    napi_value ret;
+    napi_create_int32(env, sessionId, &ret);
+    return ret;
+}
+
+napi_value SeekBitmapSubtitleSession(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 2) {
+        int32_t sessionId = -1;
+        int64_t posMs = 0;
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int64(env, args[1], &posMs);
+        prism::BitmapSubtitleManager::Instance().Seek(sessionId, posMs);
+    }
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value PollBitmapSubtitleFrame(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 2) {
+        int32_t sessionId = -1;
+        int64_t posMs = 0;
+        napi_get_value_int32(env, args[0], &sessionId);
+        napi_get_value_int64(env, args[1], &posMs);
+        prism::BitmapSubtitleFrame frame;
+        if (prism::BitmapSubtitleManager::Instance().PollFrame(sessionId, posMs, frame)) {
+            napi_value obj;
+            napi_create_object(env, &obj);
+            SetInt64Prop(env, obj, "startMs", frame.startMs);
+            SetInt64Prop(env, obj, "endMs", frame.endMs);
+            SetIntProp(env, obj, "x", frame.x);
+            SetIntProp(env, obj, "y", frame.y);
+            SetIntProp(env, obj, "width", frame.width);
+            SetIntProp(env, obj, "height", frame.height);
+            SetIntProp(env, obj, "canvasWidth", frame.canvasWidth);
+            SetIntProp(env, obj, "canvasHeight", frame.canvasHeight);
+            napi_value rgbaBuf = CreateArrayBufferFromVec(env, frame.rgba);
+            napi_set_named_property(env, obj, "rgba", rgbaBuf);
+            return obj;
+        }
+    }
+    napi_value nullVal;
+    napi_get_null(env, &nullVal);
+    return nullVal;
+}
+
+napi_value CloseBitmapSubtitleSession(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        int32_t sessionId = -1;
+        napi_get_value_int32(env, args[0], &sessionId);
+        prism::BitmapSubtitleManager::Instance().Close(sessionId);
+    }
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+// ============================================================================
+// P3: Unified FFmpeg Demux + OH_AVCodec HW Video + FFmpeg SW Audio (OHAudio)
+// ============================================================================
+
+std::shared_ptr<prism::UnifiedPlayerEngine> FindUnifiedPlayer(int32_t id) {
+    std::lock_guard<std::mutex> lock(g_unifiedMutex);
+    auto it = g_unifiedPlayers.find(id);
+    return it != g_unifiedPlayers.end() ? it->second : nullptr;
+}
+
+void UnifiedEventCallJs(napi_env env, napi_value jsCallback, void* /*ctx*/, void* data) {
+    auto* ev = static_cast<prism::UnifiedPlayerEvent*>(data);
+    if (!ev) return;
+    if (env && jsCallback) {
+        napi_value obj;
+        napi_create_object(env, &obj);
+        auto setStr = [&](const char* k, const std::string& v) {
+            napi_value val;
+            napi_create_string_utf8(env, v.c_str(), v.size(), &val);
+            napi_set_named_property(env, obj, k, val);
+        };
+        auto setI32 = [&](const char* k, int32_t v) {
+            napi_value val;
+            napi_create_int32(env, v, &val);
+            napi_set_named_property(env, obj, k, val);
+        };
+        auto setI64 = [&](const char* k, int64_t v) {
+            napi_value val;
+            napi_create_int64(env, v, &val);
+            napi_set_named_property(env, obj, k, val);
+        };
+        setStr("type", ev->type);
+        setI32("state", ev->state);
+        setI32("positionMs", ev->positionMs);
+        setI64("durationMs", ev->durationMs);
+        setI32("width", ev->width);
+        setI32("height", ev->height);
+        setI32("errorCode", ev->errorCode);
+        if (!ev->errorMsg.empty()) setStr("errorMsg", ev->errorMsg);
+        if (!ev->decoderMode.empty()) setStr("decoderMode", ev->decoderMode);
+        napi_value undef;
+        napi_get_undefined(env, &undef);
+        napi_call_function(env, undef, jsCallback, 1, &obj, nullptr);
+    }
+    delete ev;
+}
+
+napi_value MakeBool(napi_env env, bool v) {
+    napi_value out;
+    napi_get_boolean(env, v, &out);
+    return out;
+}
+
+napi_value CreateUnifiedPlayer(napi_env env, napi_callback_info /*info*/) {
+    int32_t id = g_nextUnifiedId.fetch_add(1);
+    auto engine = std::make_shared<prism::UnifiedPlayerEngine>(id);
+    {
+        std::lock_guard<std::mutex> lock(g_unifiedMutex);
+        g_unifiedPlayers[id] = std::move(engine);
+    }
+    napi_value out;
+    napi_create_int32(env, id, &out);
+    return out;
+}
+
+napi_value DestroyUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc >= 1) {
+        int32_t id = 0;
+        napi_get_value_int32(env, args[0], &id);
+        std::shared_ptr<prism::UnifiedPlayerEngine> eng;
+        napi_threadsafe_function tsfn = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_unifiedMutex);
+            auto it = g_unifiedPlayers.find(id);
+            if (it != g_unifiedPlayers.end()) {
+                eng = std::move(it->second);
+                g_unifiedPlayers.erase(it);
+            }
+            auto cbIt = g_unifiedCallbacks.find(id);
+            if (cbIt != g_unifiedCallbacks.end()) {
+                tsfn = cbIt->second;
+                g_unifiedCallbacks.erase(cbIt);
+            }
+        }
+        if (eng) {
+            eng->SetEventCallback(nullptr);
+            std::thread([e = std::move(eng)]() { e->Destroy(); }).detach();
+        }
+        if (tsfn) {
+            napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+        }
+    }
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value BindUnifiedSurface(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    std::string surfaceId = GetStringArg(env, args[1]);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->BindSurface(surfaceId) : false);
+}
+
+napi_value SetUnifiedUrlSource(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    std::string url = GetStringArg(env, args[1]);
+    std::string headersJson = argc >= 3 ? GetStringArg(env, args[2]) : "";
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetUrlSource(url, headersJson) : false);
+}
+
+napi_value SetUnifiedFdSource(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 4) return MakeBool(env, false);
+    int32_t id = 0, fd = -1;
+    int64_t offset = 0, size = 0;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_int32(env, args[1], &fd);
+    napi_get_value_int64(env, args[2], &offset);
+    napi_get_value_int64(env, args[3], &size);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetFdSource(fd, offset, size) : false);
+}
+
+napi_value PrepareUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->Prepare() : false);
+}
+
+napi_value PlayUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->Play() : false);
+}
+
+napi_value PauseUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->Pause() : false);
+}
+
+napi_value StopUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) return MakeBool(env, false);
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->Stop() : false);
+}
+
+napi_value SeekUnifiedPlayer(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0;
+    int64_t posMs = 0;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_int64(env, args[1], &posMs);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->Seek(posMs) : false);
+}
+
+napi_value SetUnifiedRate(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0;
+    double rate = 1.0;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_double(env, args[1], &rate);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetRate(static_cast<float>(rate)) : false);
+}
+
+napi_value SetUnifiedVolume(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0;
+    double vol = 1.0;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_double(env, args[1], &vol);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetVolume(static_cast<float>(vol)) : false);
+}
+
+napi_value SetUnifiedVolumeGain(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0, gainPct = 100;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_int32(env, args[1], &gainPct);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetVolumeGain(gainPct) : false);
+}
+
+napi_value SetUnifiedAudioDelay(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0, delayMs = 0;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_int32(env, args[1], &delayMs);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SetAudioDelay(delayMs) : false);
+}
+
+napi_value GetUnifiedTracks(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_value arr;
+    napi_create_array(env, &arr);
+    if (argc < 1) return arr;
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    if (!eng) return arr;
+    auto tracks = eng->GetTracks();
+    for (size_t i = 0; i < tracks.size(); ++i) {
+        const auto& t = tracks[i];
+        napi_value item;
+        napi_create_object(env, &item);
+        auto setI32 = [&](const char* k, int32_t v) {
+            napi_value val;
+            napi_create_int32(env, v, &val);
+            napi_set_named_property(env, item, k, val);
+        };
+        auto setStr = [&](const char* k, const std::string& v) {
+            napi_value val;
+            napi_create_string_utf8(env, v.c_str(), v.size(), &val);
+            napi_set_named_property(env, item, k, val);
+        };
+        setI32("index", t.index);
+        setI32("trackType", t.trackType);
+        setStr("mimeType", t.mimeType);
+        setStr("language", t.language);
+        setStr("title", t.title);
+        setI32("sampleRate", t.sampleRate);
+        setI32("channels", t.channels);
+        setI32("width", t.width);
+        setI32("height", t.height);
+        napi_set_element(env, arr, static_cast<uint32_t>(i), item);
+    }
+    return arr;
+}
+
+napi_value SelectUnifiedTrack(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) return MakeBool(env, false);
+    int32_t id = 0, trackIdx = -1;
+    napi_get_value_int32(env, args[0], &id);
+    napi_get_value_int32(env, args[1], &trackIdx);
+    auto eng = FindUnifiedPlayer(id);
+    return MakeBool(env, eng ? eng->SelectTrack(trackIdx) : false);
+}
+
+napi_value SetUnifiedEventCallback(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    if (argc < 2) return undef;
+    int32_t id = 0;
+    napi_get_value_int32(env, args[0], &id);
+    auto eng = FindUnifiedPlayer(id);
+    if (!eng) return undef;
+
+    napi_value resName;
+    napi_create_string_utf8(env, "UnifiedPlayerEvent", NAPI_AUTO_LENGTH, &resName);
+    napi_threadsafe_function tsfn = nullptr;
+    if (napi_create_threadsafe_function(env, args[1], nullptr, resName, 0, 1, nullptr, nullptr, nullptr,
+                                        UnifiedEventCallJs, &tsfn) != napi_ok) {
+        return undef;
+    }
+
+    napi_threadsafe_function oldTsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_unifiedMutex);
+        auto it = g_unifiedCallbacks.find(id);
+        if (it != g_unifiedCallbacks.end()) {
+            oldTsfn = it->second;
+        }
+        g_unifiedCallbacks[id] = tsfn;
+    }
+    if (oldTsfn) {
+        napi_release_threadsafe_function(oldTsfn, napi_tsfn_abort);
+    }
+    eng->SetEventCallback([tsfn](const prism::UnifiedPlayerEvent& ev) {
+        auto* copy = new prism::UnifiedPlayerEvent(ev);
+        if (napi_call_threadsafe_function(tsfn, copy, napi_tsfn_nonblocking) != napi_ok) {
+            delete copy;
+        }
+    });
+    return undef;
+}
+
+napi_value StartWifiTransferServer(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t port = 0;
+    if (argc >= 1) {
+        std::string uploadDir = GetStringArg(env, args[0]);
+        int32_t preferredPort = 8088;
+        if (argc >= 2) {
+            napi_valuetype t = napi_undefined;
+            if (napi_typeof(env, args[1], &t) == napi_ok && t == napi_number) {
+                napi_get_value_int32(env, args[1], &preferredPort);
+            }
+        }
+        port = prism::WifiTransferServer::Instance().Start(uploadDir, preferredPort);
+    }
+    napi_value ret;
+    napi_create_int32(env, port, &ret);
+    return ret;
+}
+
+napi_value StopWifiTransferServer(napi_env env, napi_callback_info /*info*/) {
+    prism::WifiTransferServer::Instance().Stop();
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+napi_value GetWifiTransferStatus(napi_env env, napi_callback_info /*info*/) {
+    auto st = prism::WifiTransferServer::Instance().GetStatus();
+    napi_value obj;
+    napi_create_object(env, &obj);
+
+    napi_value vRunning;
+    napi_get_boolean(env, st.running, &vRunning);
+    napi_set_named_property(env, obj, "running", vRunning);
+
+    napi_value vPort;
+    napi_create_int32(env, st.port, &vPort);
+    napi_set_named_property(env, obj, "port", vPort);
+
+    napi_value vRev;
+    napi_create_int64(env, static_cast<int64_t>(st.revision), &vRev);
+    napi_set_named_property(env, obj, "revision", vRev);
+
+    napi_value vCount;
+    napi_create_int32(env, static_cast<int32_t>(st.uploadedCount), &vCount);
+    napi_set_named_property(env, obj, "uploadedCount", vCount);
+
+    napi_value vActiveFile;
+    napi_create_string_utf8(env, st.activeFile.c_str(), st.activeFile.size(), &vActiveFile);
+    napi_set_named_property(env, obj, "activeFile", vActiveFile);
+
+    napi_value vRec;
+    napi_create_int64(env, st.activeReceivedBytes, &vRec);
+    napi_set_named_property(env, obj, "activeReceivedBytes", vRec);
+
+    napi_value vTot;
+    napi_create_int64(env, st.activeTotalBytes, &vTot);
+    napi_set_named_property(env, obj, "activeTotalBytes", vTot);
+
+    napi_value vLast;
+    napi_create_string_utf8(env, st.lastCompletedFile.c_str(), st.lastCompletedFile.size(), &vLast);
+    napi_set_named_property(env, obj, "lastCompletedFile", vLast);
+    return obj;
+}
+
 } // namespace
 
 EXTERN_C_START
@@ -944,7 +1749,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"startStreamProxy", nullptr, StartStreamProxy, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopStreamProxy", nullptr, StopStreamProxy, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"registerProxyStream", nullptr, RegisterProxyStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"castRelay", nullptr, CastRelay, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"unregisterProxyStream", nullptr, UnregisterProxyStream, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"resetProxyConnections", nullptr, ResetProxyConnections, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getProxyStats", nullptr, GetProxyStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clearProxyDiskCache", nullptr, ClearProxyDiskCache, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getProxyCacheBitmap", nullptr, GetProxyCacheBitmap, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -974,6 +1781,37 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"smbListDirectory", nullptr, SmbListDirectory, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"smbReadTextFile", nullptr, SmbReadTextFile, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"smbReadFileBytes", nullptr, SmbReadFileBytes, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeChaptersFromUrl", nullptr, ProbeChaptersFromUrl<false>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeMediaFromUrl", nullptr, ProbeChaptersFromUrl<true>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeChaptersFromFd", nullptr, ProbeChaptersFromFd<false>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"probeMediaFromFd", nullptr, ProbeChaptersFromFd<true>, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"extractThumbnailFromFd", nullptr, ExtractThumbnailFromFd, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"extractThumbnailFromProxy", nullptr, ExtractThumbnailFromProxy, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"openBitmapSubtitleSessionAsync", nullptr, OpenBitmapSubtitleSessionAsync, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"openBitmapSubtitleSession", nullptr, OpenBitmapSubtitleSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"seekBitmapSubtitleSession", nullptr, SeekBitmapSubtitleSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pollBitmapSubtitleFrame", nullptr, PollBitmapSubtitleFrame, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"closeBitmapSubtitleSession", nullptr, CloseBitmapSubtitleSession, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"createUnifiedPlayer", nullptr, CreateUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"destroyUnifiedPlayer", nullptr, DestroyUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"bindUnifiedSurface", nullptr, BindUnifiedSurface, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedUrlSource", nullptr, SetUnifiedUrlSource, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedFdSource", nullptr, SetUnifiedFdSource, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"prepareUnifiedPlayer", nullptr, PrepareUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"playUnifiedPlayer", nullptr, PlayUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pauseUnifiedPlayer", nullptr, PauseUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stopUnifiedPlayer", nullptr, StopUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"seekUnifiedPlayer", nullptr, SeekUnifiedPlayer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedRate", nullptr, SetUnifiedRate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedVolume", nullptr, SetUnifiedVolume, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedVolumeGain", nullptr, SetUnifiedVolumeGain, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedAudioDelay", nullptr, SetUnifiedAudioDelay, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getUnifiedTracks", nullptr, GetUnifiedTracks, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"selectUnifiedTrack", nullptr, SelectUnifiedTrack, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setUnifiedEventCallback", nullptr, SetUnifiedEventCallback, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"startWifiTransferServer", nullptr, StartWifiTransferServer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"stopWifiTransferServer", nullptr, StopWifiTransferServer, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getWifiTransferStatus", nullptr, GetWifiTransferStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
     RegisterRarArchive(env, exports);

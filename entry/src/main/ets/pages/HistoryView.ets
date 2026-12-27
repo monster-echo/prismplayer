@@ -119,13 +119,7 @@ export struct HistoryView {
               ForEach(this.store.getVisibleWatchHistory(), (rec: WatchHistoryRecord) => {
                 GridItem() {
                   Row({ space: 14 }) {
-                    if (rec.posterUrl) {
-                      Image(MediaArtwork.resolve(rec.posterUrl))
-                        .width(98)
-                        .height(62)
-                        .objectFit(ImageFit.Cover)
-                        .borderRadius(10)
-                    } else {
+                    Stack() {
                       Column() {
                         Image($r('app.media.ic_file_video'))
                           .width(26)
@@ -143,9 +137,16 @@ export struct HistoryView {
                       })
                       .borderRadius(10)
                       .border({ width: 0.6, color: $r('app.color.fill_strong') })
-                    }
+                      if (rec.posterUrl) {
+                        Image(MediaArtwork.resolve(rec.posterUrl))
+                          .width(98)
+                          .height(62)
+                          .objectFit(ImageFit.Cover)
+                          .borderRadius(10)
+                      }
+                    }.width(98).height(62).borderRadius(10).clip(true)
 
-                    Column({ space: 5 }) {
+                    Column({ space: 3 }) {
                       Text(rec.title)
                         .fontSize(15)
                         .fontWeight(FontWeight.Medium)
@@ -153,15 +154,17 @@ export struct HistoryView {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-                      Text(
-                        `${rec.finished ? '已看完' : '已看至 ' + Formatters.formatDuration(rec.positionMs)}` +
-                        `${rec.durationMs > 0 ? ' / ' + Formatters.formatDuration(rec.durationMs) : ''}` +
-                        ` · ${Formatters.formatRelativeTime(rec.updatedAt)}`
-                      )
+                      Text((rec.finished ? '已看完' : Formatters.formatDuration(rec.positionMs)) +
+                        (rec.durationMs > 0 ? ' / ' + Formatters.formatDuration(rec.durationMs) : ''))
                         .fontSize(12)
                         .fontColor($r('app.color.text_body_muted'))
                         .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        .minFontSize(10)
+                        .maxFontSize(12)
+                      Text(Formatters.formatRelativeTime(rec.updatedAt))
+                        .fontSize(11)
+                        .fontColor($r('app.color.text_body_muted'))
+                        .maxLines(1)
 
                       Row() {
                         Row()
@@ -218,13 +221,13 @@ export struct HistoryView {
                   .border({ width: 0.8, color: $r('app.color.fill_strong') })
                   .onClick(() => this.onOpenDetail(this.resolveItem(rec)))
                 }
-              }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.positionMs}_${rec.durationMs}_${rec.finished ? 1 : 0}_${rec.updatedAt}`)
+              }, (rec: WatchHistoryRecord) => `${rec.itemId}_${rec.posterUrl}_${rec.title}_${rec.positionMs}_${rec.durationMs}_${rec.finished ? 1 : 0}_${rec.updatedAt}`)
             }
             .columnsTemplate(this.gridTemplate())
             .columnsGap(12)
             .rowsGap(12)
             .width('100%')
-          }.edgeEffect(EdgeEffect.Spring)
+          }.edgeEffect(EdgeEffect.None)
           .height('100%')
           .width('100%')
           .align(Alignment.TopStart)
@@ -238,7 +241,12 @@ export struct HistoryView {
         .width('100%')
         .onRefreshing(async () => {
           this.refreshing = true;
+          const started = Date.now();
           await this.store.reloadAllData();
+          const elapsed = Date.now() - started;
+          if (elapsed < 260) {
+            await new Promise<void>(resolve => setTimeout(resolve, 260 - elapsed));
+          }
           this.refreshing = false;
         })
       }
